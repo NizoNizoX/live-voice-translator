@@ -1,136 +1,163 @@
 # Live Voice Translator
 
-Push-to-Talk hlasový prekladač pre Windows: podržíš **Space**, povieš vetu po slovensky,
-po pustení sa nahrávka prepíše (Groq Whisper), preloží (DeepSeek) a prehrá vybraným
-hlasom (Edge TTS) na zvolené výstupné zariadenie — slúchadlá alebo virtuálny kábel do Teams/Zoomu.
+Windows appka, ktorá prekladá **oba smery hovoru súčasne** — bez tlačidiel na štart:
+počúva, rozpozná reč, preloží a prehrá. Jediné tlačidlo prepína „prekladám" / „len presúvam zvuk".
 
 ```
-mikrofón → [PTT] → Groq Whisper (STT) → DeepSeek (preklad) → Edge TTS → výstupné zariadenie
+Kanál 1:  mikrofón (SK) ──────────► Groq Whisper ► DeepSeek ► Edge TTS ─► CABLE Input ─► Teams počuje anglicky
+Kanál 2:  Speakers [loopback] (EN) ► Groq Whisper ► DeepSeek ► Edge TTS ─► slúchadlá ─► ty počuješ po slovensky
 ```
 
 ## Čo to vie
 
 | | |
 |---|---|
-| PTT | drž `Space` v okne alebo globálne (voliteľné), alebo tlačidlo MYSLI |
-| Jazyky | zdroj sk / en / de / cs, cieľ podľa vybraného hlasu |
+| Kanály | dva nezávislé, oba bežia stále; každý má vlastný vstup, jazyk, hlas a výstup |
+| Vstupy | mikrofóny, virtuálne káble aj **WASAPI loopback** každého reproduktora (netreba druhý kábel) |
+| Jazyky | sk / en / de / cs na vstupe, jazyk výstupu určuje zvolený hlas |
 | Hlasy | 10 neurónových hlasov Edge TTS (SK, EN-US, EN-GB, DE, CZ) |
-| Zariadenia | dynamický zoznam vstupov a výstupov, voľba sa pamätá medzi spusteniami |
-| Bypass | prepne na púhy prechod zvuku bez prekladu („kill switch") |
-| Náhľad | pri nahrávaní ukazuje úroveň a upozorní na ticho |
-| Latencia | na tejto stanici: STT ~0,3 s, preklad ~0,6–1,0 s, TTS ~1,3 s |
+| Bypass | jedno tlačidlo: vstup → výstup bez rozpoznávania a syntézy |
+| VAD | reč sa delí podľa energie (peak aj RMS) s adaptívnym šumovým dnom |
+| Filtrácia | halucinácie Whisperu sa zahadzujú podľa energie konkrétnej výpovede |
+| Latencia | ~2 s od konca vety (STT 0,3 s · preklad 0,5–0,9 s · TTS 1,1 s) |
+
+## Inštalácia
+
+```bat
+cd C:\Users\<user>\live-voice-translator
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+`.env` v koreni projektu (nie je v gite):
+
+```
+GROQ_API_KEY=...        # Whisper STT  (console.groq.com)
+DEEPSEEK_API_KEY=...    # preklad      (platform.deepseek.com)
+GOOGLE_API_KEY=...      # voliteľné: tools/gemini_review.py
+```
 
 ## Spustenie
 
 ```bat
-launch_gui.bat            :: GUI
-run_cli.bat --list        :: zoznam audio zariadení
-run_cli.bat --sec 4       :: CLI: Enter = nahrať 4 s, preložiť, prehrať
+launch_gui.bat                 :: GUI (pythonw, bez konzoly)
+run_cli.bat --list             :: zoznam audio zariadení
+.venv\Scripts\python.exe cli_translator.py --sec 4   :: rýchly test mikrofónu z terminálu
 ```
 
-Priamo:
+Launchery čistia `PYTHONPATH` a spúšťajú Python s `-E -s`, aby si nevytiahol cudzí
+`numpy` z iného prostredia (`DLL load failed ... Access is denied`).
 
-```bat
-runtime\python.exe windows_gui.py
-runtime\python.exe cli_translator.py --src sk --voice en-US-AriaNeural --sec 5
-```
+## Zapojenie do Teams (Windows)
 
-`runtime\` je priložený Python 3.14 s nainštalovanými knižnicami (PyQt6, sounddevice,
-soundfile, edge-tts, keyboard). Ak ho nemáš, použi vlastný Python a `pip install -r requirements.txt`.
+| kde | nastavenie |
+|---|---|
+| Teams → Reproduktor | `Speakers (Realtek)` — aby ho appka mohla čítať cez loopback |
+| Teams → Mikrofón | `CABLE Output (VB-Audio Virtual Cable)` — sem appka posiela preklad |
+| Appka, kanál 1 | vstup `Headset (…) [WASAPI]`, výstup `CABLE Input`, hlas EN |
+| Appka, kanál 2 | vstup `Speakers (Realtek) [Loopback]`, výstup slúchadlá, hlas SK |
 
-## Kľúče
+Platí: protistrana počuje angličtinu z kanála 1, ty počuješ slovenčinu v slúchadlách
+ku angličtine z reproduktorov. Preklad a počúvanie idú po **rôznych** zariadeniach, takže
+sa appka nikdy nenahrá sama.
 
-V koreni projektu `.env` (nie je v gite):
+> Loopback zachytí **všetko**, čo PC prehráva (hudba, notifikácie). Ak chceš izolovať len
+> hovor, treba druhý kábel — VB-CABLE A+B (donateware, 15 $ + reboot) alebo VoiceMeeter.
 
-```
-GROQ_API_KEY=...        # Whisper STT (console.groq.com)
-DEEPSEEK_API_KEY=...    # preklad (platform.deepseek.com)
-```
+## Ako sa rozhoduje, čo je reč
+
+1. **VAD** (`core/listen.py`): blok je reč, keď prekročí prah **peak aj RMS** voči
+   adaptívnemu šumovému dnu. Presety (`LISTEN_PRESETS` v `core/settings.py`):
+
+   | preset | ticho = koniec vety | max dĺžka | min. reč |
+   |---|---|---|---|
+   | `fast` (default) | 0,35 s | 5 s | 0,30 s |
+   | `balanced` | 0,45 s | 8 s | 0,35 s |
+   | `calm` | 0,60 s | 12 s | 0,40 s |
+
+2. **Whisper**: Groq vracia `verbose_json`; segmenty s `no_speech_prob > 0,55` alebo
+   `avg_logprob < −1,0` sa zahadzujú.
+3. **Filter halucinácií** (`core/filters.py`): známa fráza („thank you", „ďakujem",
+   „subtitles by"…) sa zahodí len vtedy, keď výpoveď **nemala energiu reči**
+   (`SPEECH_PEAK = 0,05`, `SPEECH_RMS = 0,008`). Hlasno povedané „ďakujem" prejde.
+   Úlomky do 3 písmen sa zahadzujú vždy. Vypnutie: `"stt_filter_hallucinations": false`.
+
+## Rozpoznávanie reči a cena
+
+| | |
+|---|---|
+| model | Groq `whisper-large-v3-turbo`, `$0,04` za hodinu audia |
+| minimálna fakturácia | **10 s na požiadavku** (krátke vety sú drahšie, než vyzerajú) |
+| reálne | obojstranný hovor ≈ **7 centov na hodinu**, preklad ~5 centov na 1000 viet |
+| free tier | 20 požiadaviek/min → appka má token bucket (`stt_max_per_minute`, default 18) |
+| Developer tier | 400/min, 200 000/deň; appka nastavená na 120/min |
+| výpadok | pri 429 sa čaká podľa `retry-after`; v režime `auto` sa prepne na **lokálny faster-whisper** (small, int8, CPU — pomalší a menej presný) |
 
 ## Overenie, že to naozaj funguje
 
 ```bat
-runtime\python.exe selftest.py            :: celý reťazec bez mikrofónu a bez zvuku
-runtime\python.exe selftest.py --play     :: navyše prehratie na výstup
-runtime\python.exe tools\gui_smoke.py     :: postaví GUI, stlačí Space cez QTest, odfotí
+.venv\Scripts\python.exe selftest.py                       :: TTS -> STT -> preklad -> TTS
+.venv\Scripts\python.exe tools\vad_speech_test.py          :: ticho nesmie dať výpoveď, reč áno
+.venv\Scripts\python.exe tools\halluc_test.py              :: filter halucinácií podľa energie
+.venv\Scripts\python.exe tools\restart_storm_test.py       :: 3x štart -> žiadne duplicity
+.venv\Scripts\python.exe tools\startup_once_test.py        :: kanály sa štartujú raz, nie dvakrát
+.venv\Scripts\python.exe tools\review_fixes_test.py        :: konfigurácia, echo_risk, resampler
+.venv\Scripts\python.exe tools\demo_listen.py              :: ukážka EN->SK cez reproduktory
 ```
 
-`selftest.py` vyrobí slovenskú vetu cez Edge TTS, pustí ju cez STT → preklad → TTS
-a vypíše, čo z toho vyšlo. Overuje teda všetky tri API a dekódovanie MP3 bez toho,
-aby niekto musel hovoriť do mikrofónu.
+Diagnostika audia (keď „mikrofón nejde"):
+
+```bat
+.venv\Scripts\python.exe tools\mic_diag.py                 :: stav endpointov, mute, úroveň
+.venv\Scripts\python.exe tools\mic_diag.py --unmute "Headset" --level 90
+.venv\Scripts\python.exe tools\mic_levels.py --seconds 20  :: živé úrovne viacerých vstupov
+.venv\Scripts\python.exe tools\mic_record.py --seconds 8   :: uloží WAV + spektrum
+.venv\Scripts\python.exe tools\mic_check.py                :: počká na reč, prepíše, preloží
+```
+
+## Časté problémy
+
+| príznak | príčina / riešenie |
+|---|---|
+| v logu „Zahodené (energia peak …)" | ticho alebo šum; appka ho zámerne neprekladá |
+| kanál „○ spadol" | zariadenie zmizlo (BT headset) alebo loopback zlyhal; daj *Obnoviť zariadenia* |
+| mikrofón dáva nuly | úroveň vo Windows je nízko → `tools\mic_diag.py --unmute "Headset" --level 90` |
+| BT headset nesníma | sníma **len cez WASAPI**; MME a DirectSound vracajú presne nuly |
+| `STT HTTP 429` | vyčerpaný limit Groqu → zvýš `stt_max_per_minute` (plán) alebo použi `stt_provider: local` |
+| prázdne okno / hneď sa zavrie | pozri `crash.log` v koreni projektu |
+
+## Nastavenia
+
+`translator_config.json` v koreni (negitovaný): zariadenia oboch kanálov
+(`ch1_in`, `ch1_out`, `ch2_in`, `ch2_out` — názov + hostAPI, nie index), jazyky,
+hlasy, `bypass`, `stt_provider` (`auto` / `groq` / `local`), `stt_max_per_minute`,
+`stt_filter_hallucinations`.
 
 ## Štruktúra
 
 ```
-windows_gui.py      PyQt6 okno, PTT, zariadenia, log
-cli_translator.py   terminálová verzia s tým istým jadrom
+windows_gui.py      PyQt6 okno: dva kanály, jedno tlačidlo, log
+cli_translator.py   terminálová verzia pre rýchle testy
 core/
-  settings.py       .env, translator_config.json, jazyky, hlasy
-  devices.py        výpočet zariadení a ich stabilné hľadanie podľa názvu
-  stt.py            Groq Whisper (WAV v pamäti, 16 kHz)
+  settings.py       .env, konfigurácia, jazyky, hlasy, presety VAD
+  devices.py        zoznam zariadení a stabilné hľadanie podľa (názov, hostAPI)
+  loopback.py       WASAPI loopback cez soundcard (bez druhého kábla)
+  listen.py         VAD: delenie reči na výpovede (peak + RMS)
+  filters.py        filter halucinácií podľa energie výpovede
+  stt.py            Groq Whisper + lokálny faster-whisper, token bucket, 429
   translate.py      DeepSeek preklad
-  tts.py            Edge TTS + prehratie s prevzorkovaním
-  dsp.py            peak, FFT prevzorkovanie
-  pipeline.py       poradie krokov a hlásenia o stave
+  tts.py            Edge TTS + prehratie (vlastný stream, prevzorkovanie)
+  dsp.py            peak, FFT prevzorkovanie, StreamingResampler
+  pipeline.py       poradie krokov, časy, hlášky
+tools/              testy a diagnostika (viď vyššie)
 selftest.py         end-to-end test bez mikrofónu
-tools/gui_smoke.py  dymový test GUI
 ```
 
-## Dva smery prekladu
+## Obmedzenia
 
-Appka má dva režimy; prepínaš ich hore v okne.
-
-| režim | kto hovorí | vstup | výstup | kde to počuješ |
-|---|---|---|---|---|
-| **PTT** (SK→EN) | ty | mikrofón headsetu | `CABLE Input` → Teams mikrofón | protistrana v hovore |
-| **Počúvam hovor** (EN→SK) | protistrana | `CABLE Output` (alebo `Stereo Mix`) | slúchadlá | ty |
-
-### Ako to zapojiť do Teams
-
-**Smerom do hovoru (ty hovoríš po slovensky):**
-1. Teams → Nastavenia → Zariadenia → **Mikrofón = `CABLE Output (VB-Audio Virtual Cable)`**
-2. V appke režim PTT, výstup `CABLE Input`, drž Space a hovor.
-
-**Smerom k tebe (protistrana hovorí po anglicky):**
-1. Teams → Nastavenia → Zariadenia → **Reproduktor = `CABLE Input (VB-Audio Virtual Cable)`**
-2. V appke režim *Počúvam hovor*, vstup `CABLE Output`, výstup slúchadlá → **Začať počúvať**.
-
-> **Pozor na jednu vec:** VB-CABLE je jeden kábel, takže oba smery naraz nejdú —
-> čo appka napíše do `CABLE Input`, to Teams číta z `CABLE Output`, a keby tam
-> zároveň posielal aj Teams, zvuky sa zmiešajú. Pre súčasné obojsmerné použitie
-> treba druhý kábel (VB-CABLE A+B alebo VoiceMeeter) alebo nechať protistranu
-> hrať do slúchadiel a appku počúvať cez `Stereo Mix`.
-
-
-## Dva paralelné prekladače (odporúčané zapojenie)
-
-Obe vetvy bežia **súčasne**, netreba nič prepínať:
-
-| vetva | vstup | výstup | kým to počuť |
-|---|---|---|---|
-| **Protistrana → ja** | `Speakers (Realtek) [Loopback]` | slúchadlá | ty (slovenský hlas) |
-| **Ja → hovor** (PTT) | mikrofón headsetu | `CABLE Input` | protistrana v Teams |
-
-V Teams na PC: **reproduktor = `Speakers (Realtek)`**, **mikrofón = `CABLE Output (VB-Audio)`**.
-
-Zvuk hovoru sa berie cez **WASAPI loopback** (knižnica `soundcard`), takže druhý
-virtuálny kábel netreba. Kábel `VB-CABLE` slúži len na cestu do hovoru.
-
-**Prečo práve takto:** loopback číta to, čo zariadenie prehráva. Keď Teams hrá do
-reproduktorov a slovenský preklad ide do slúchadiel, nič sa nenahráva dvakrát.
-Keby oboje išlo do slúchadiel, appka na čas prehrávania ohluchne (spätná väzba).
-
-Pozor: loopback zachytí **všetko**, čo PC prehráva (hudba, notifikácie). Ak chceš
-izolovať len hovor, treba druhý kábel — VB-CABLE A+B (donateware, 15 $ + reboot).
-
-## Obmedzenia, ktoré treba poznať
-
-- **Smerovanie do Teams** vyžaduje nainštalovaný virtuálny audio kábel (napr. VB-CABLE):
-  výstup nastav na `CABLE Input`, v Teams vyber `CABLE Output` ako mikrofón.
-  Bez kábla appka prehráva len do slúchadiel/reproduktorov.
-- **Bluetooth headset**: mikrofón sa prepne do HFP režimu (nižšia kvalita zvuku).
-  Stream držíme otvorený, aby prvé slovo nevyšlo naprázdno — prvý pokus po
-  pripojení preto môže trvať dlhšie.
-- **Windows mikrofón**: ak je zariadenie stlmené alebo ho blokuje iná aplikácia,
-  dostanete digitálne ticho; GUI ťa na to upozorní hláškou „Nahrávka je ticho".
-- Preklad posiela text do cloudu (Groq + DeepSeek) — nie je to lokálne.
+- Preklad posiela text do cloudu (Groq + DeepSeek); lokálny je len fallback STT.
+- Lokálny faster-whisper (small/int8) je ~2× pomalší než realtime a na slovenčine citeľne
+  slabší — hodí sa na výpadok, nie ako hlavná cesta.
+- Loopback nie je izolovaný od ostatných zvukov PC.
+- Po odpojení BT headsetu treba dať *Obnoviť zariadenia*.
+- Verzia je Windows-only (PortAudio + Media Foundation); telefónna verzia by bola nová appka.
