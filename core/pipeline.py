@@ -14,7 +14,7 @@ import numpy as np
 
 from . import dsp
 from . import tts as tts_mod
-from .filters import is_hallucination
+from .filters import is_hallucination, is_tiny
 from .settings import load_config, voice_lang
 from .stt import STTEngine, STTError
 from .translate import DeepSeekTranslator, TranslateError
@@ -122,8 +122,10 @@ class VoicePipeline:
             peak = dsp.peak(audio)
             rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
             if is_hallucination(res.text, peak=peak, rms=rms):
-                res.warnings.append(
-                    f"Zahodené (energia peak {peak:.3f}, rms {rms:.4f}): „{res.text[:40]}\"")
+                # pomenuj skutočný dôvod: úlomok vs. ticho (pri ladení to inak zavádza)
+                reason = ("príliš krátke" if is_tiny(res.text)
+                          else f"energia peak {peak:.3f}, rms {rms:.4f}")
+                res.warnings.append(f"Zahodené ({reason}): „{res.text[:40]}\"")
                 emit("warn", res.warnings[-1])
                 res.text = ""
                 return res
