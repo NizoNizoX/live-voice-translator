@@ -1,0 +1,1303 @@
+===== FILE: core/settings.py (131 lines) =====
+   1| """Základné nastavenia a klúče pre Live Voice Translator.
+   2| 
+   3| Kľúče sa berú z prostredia; ak chýbajú, načítajú sa z .env v koreni projektu
+   4| (súbor nie je v gite). Nič sa nevypisuje - ani do logu.
+   5| """
+   6| from __future__ import annotations
+   7| 
+   8| import json
+   9| import os
+  10| from pathlib import Path
+  11| 
+  12| PROJECT_ROOT = Path(__file__).resolve().parent.parent
+  13| ENV_PATH = PROJECT_ROOT / ".env"
+  14| CONFIG_JSON = PROJECT_ROOT / "translator_config.json"
+  15| 
+  16| #: jazyk -> názov pre prompt a pre Whisper
+  17| LANGS = {
+  18|     "sk": "Slovak",
+  19|     "en": "English",
+  20|     "de": "German",
+  21|     "cs": "Czech",
+  22| }
+  23| 
+  24| #: hlasy Edge TTS zoradené po jazykoch; prvý v každom jazyku je default
+  25| VOICES = {
+  26|     "sk": [
+  27|         ("sk-SK-LukasNeural", "Lukáš (mužský)"),
+  28|         ("sk-SK-ViktoriaNeural", "Viktória (ženský)"),
+  29|     ],
+  30|     "en": [
+  31|         ("en-US-AriaNeural", "Aria (ženský, US)"),
+  32|         ("en-US-AndrewNeural", "Andrew (mužský, US)"),
+  33|         ("en-GB-SoniaNeural", "Sonia (ženský, UK)"),
+  34|         ("en-GB-RyanNeural", "Ryan (mužský, UK)"),
+  35|     ],
+  36|     "de": [
+  37|         ("de-DE-KatjaNeural", "Katja (ženský)"),
+  38|         ("de-DE-ConradNeural", "Conrad (mužský)"),
+  39|     ],
+  40|     "cs": [
+  41|         ("cs-CZ-VlastaNeural", "Vlasta (ženský)"),
+  42|         ("cs-CZ-AntoninNeural", "Antonín (mužský)"),
+  43|     ],
+  44| }
+  45| 
+  46| DEFAULT_CONFIG = {
+  47|     "input_name": "",
+  48|     "input_hostapi": "",
+  49|     "output_name": "",
+  50|     "output_hostapi": "",
+  51|     "src_lang": "sk",
+  52|     "tgt_voice": "en-US-AriaNeural",
+  53|     "bypass": False,
+  54|     "global_hotkey": False,
+  55|     "sample_rate": 16000,
+  56|     #: režim počúvania protistrany (hovor -> ty)
+  57|     "mode": "ptt",                  # "ptt" alebo "listen"
+  58|     "listen_input_name": "",
+  59|     "listen_input_hostapi": "",
+  60|     "listen_lang": "en",
+  61|     "listen_voice": "sk-SK-LukasNeural",
+  62|     "listen_preset": "fast",         # fast | balanced | calm
+  63|     "talk_mic_name": "",
+  64|     "talk_mic_hostapi": "",
+  65|     "talk_out_name": "",
+  66|     "talk_out_hostapi": "",
+  67|     "talk_voice": "en-US-AndrewNeural",
+  68|     "stt_provider": "auto",   # auto | groq | local
+  69|     "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
+  70|     "stt_filter_hallucinations": True,
+  71|     # kanál 1 (typicky mikrofón -> kábel) a kanál 2 (loopback -> slúchadlá);
+  72|     # hodnoty: názov zariadenia (loopback) alebo [názov, hostAPI]
+  73|     "ch1_in": None, "ch1_lang": "sk", "ch1_out": None, "ch1_voice": "en-US-AriaNeural",
+  74|     "ch2_in": None, "ch2_lang": "en", "ch2_out": None, "ch2_voice": "sk-SK-LukasNeural",
+  75| }
+  76| 
+  77| #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
+  78| #: volaní API a občas odseknutá veta; dlhšie kusy = plynulejší preklad, ale
+  79| #: človek čaká, kým druhý domluví.
+  80| LISTEN_PRESETS = {
+  81|     "fast": {"min_speech": 0.30, "silence_end": 0.35, "max_len": 5.0, "rel": 2.6,
+  82|              "floor_rms": 0.006, "rel_rms": 2.8},
+  83|     "balanced": {"min_speech": 0.35, "silence_end": 0.45, "max_len": 8.0, "rel": 2.8,
+  84|                  "floor_rms": 0.005, "rel_rms": 2.5},
+  85|     "calm": {"min_speech": 0.40, "silence_end": 0.60, "max_len": 12.0, "rel": 3.0,
+  86|              "floor_rms": 0.005, "rel_rms": 2.5},
+  87| }
+  88| 
+  89| 
+  90| def load_env() -> None:
+  91|     """Načíta .env do os.environ; existujúce premenné neprepisuje."""
+  92|     if not ENV_PATH.exists():
+  93|         return
+  94|     for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+  95|         line = raw.strip()
+  96|         if not line or line.startswith("#") or "=" not in line:
+  97|             continue
+  98|         key, value = line.split("=", 1)
+  99|         key = key.strip()
+ 100|         value = value.strip().strip('"').strip("'")
+ 101|         if key and key not in os.environ:
+ 102|             os.environ[key] = value
+ 103| 
+ 104| 
+ 105| def api_key(name: str) -> str:
+ 106|     load_env()
+ 107|     return os.environ.get(name, "").strip()
+ 108| 
+ 109| 
+ 110| def load_config() -> dict:
+ 111|     cfg = dict(DEFAULT_CONFIG)
+ 112|     if CONFIG_JSON.exists():
+ 113|         try:
+ 114|             data = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
+ 115|             if isinstance(data, dict):
+ 116|                 cfg.update({k: v for k, v in data.items() if v is not None})
+ 117|         except (OSError, ValueError):
+ 118|             pass
+ 119|     return cfg
+ 120| 
+ 121| 
+ 122| def save_config(cfg: dict) -> None:
+ 123|     try:
+ 124|         CONFIG_JSON.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+ 125|     except OSError:
+ 126|         pass
+ 127| 
+ 128| 
+ 129| def voice_lang(voice: str) -> str:
+ 130|     """Jazyk cieľového hlasu z jeho názvu (sk-SK-LukasNeural -> sk)."""
+ 131|     return voice.split("-", 1)[0].lower() if "-" in voice else "en"
+
+===== FILE: core/devices.py (124 lines) =====
+   1| """Výber audio zariadení cez sounddevice.
+   2| 
+   3| Indexy zariadení sa medzi spusteniami menia (Bluetooth sa pripája/odpája),
+   4| preto sa v konfigurácii ukladá dvojica (názov, host API) a index sa pri
+   5| štarte hľadá znova. To je hlavný dôvod, prečo uložené číslo nestačí.
+   6| """
+   7| from __future__ import annotations
+   8| 
+   9| from dataclasses import dataclass
+  10| 
+  11| import sounddevice as sd
+  12| 
+  13| 
+  14| @dataclass
+  15| class Device:
+  16|     index: int
+  17|     name: str
+  18|     hostapi: str
+  19|     max_in: int
+  20|     max_out: int
+  21|     default_sr: int
+  22| 
+  23|     @property
+  24|     def is_input(self) -> bool:
+  25|         return self.max_in > 0
+  26| 
+  27|     @property
+  28|     def is_output(self) -> bool:
+  29|         return self.max_out > 0
+  30| 
+  31|     def label(self) -> str:
+  32|         return f"{self.name}  [{self.hostapi}]"
+  33| 
+  34| 
+  35| #: poradie host API pri zhode názvu zariadenia.
+  36| #: Vstup: na tomto stroji sníma Bluetooth headset LEN cez WASAPI - MME aj
+  37| #: DirectSound vracajú presné nuly (overené meraním úrovní počas reči).
+  38| #: Výstup: WASAPI má najnižšiu latenciu; ak neprijme frekvenciu, náš kód
+  39| #: prevzorkuje, takže je bezpečný aj tam.
+  40| HOST_PREF = {
+  41|     "input": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
+  42|     "output": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
+  43| }
+  44| 
+  45| 
+  46| def _hostapi_name(index: int) -> str:
+  47|     try:
+  48|         return sd.query_hostapis(index)["name"]
+  49|     except Exception:
+  50|         return "?"
+  51| 
+  52| 
+  53| def list_devices() -> list[Device]:
+  54|     out: list[Device] = []
+  55|     try:
+  56|         raw = sd.query_devices()
+  57|     except Exception:
+  58|         return out
+  59|     for idx, dev in enumerate(raw):
+  60|         max_in = int(dev.get("max_input_channels") or 0)
+  61|         max_out = int(dev.get("max_output_channels") or 0)
+  62|         if not max_in and not max_out:
+  63|             continue
+  64|         out.append(
+  65|             Device(
+  66|                 index=idx,
+  67|                 name=str(dev.get("name") or f"device {idx}"),
+  68|                 hostapi=_hostapi_name(int(dev.get("hostapi") or 0)),
+  69|                 max_in=max_in,
+  70|                 max_out=max_out,
+  71|                 default_sr=int(dev.get("default_samplerate") or 44100),
+  72|             )
+  73|         )
+  74|     return out
+  75| 
+  76| 
+  77| def inputs() -> list[Device]:
+  78|     return [d for d in list_devices() if d.is_input]
+  79| 
+  80| 
+  81| def outputs() -> list[Device]:
+  82|     return [d for d in list_devices() if d.is_output]
+  83| 
+  84| 
+  85| def find(devices: list[Device], name: str, hostapi: str = "") -> Device | None:
+  86|     """Nájde zariadenie podľa uloženého názvu; host API rozhoduje pri zhode mien."""
+  87|     if not name:
+  88|         return None
+  89|     same_name = [d for d in devices if d.name == name]
+  90|     if not same_name:
+  91|         return None
+  92|     if hostapi:
+  93|         for d in same_name:
+  94|             if d.hostapi == hostapi:
+  95|                 return d
+  96|     kind = "input" if same_name[0].is_input else "output"
+  97|     for wanted in HOST_PREF[kind]:
+  98|         for d in same_name:
+  99|             if d.hostapi == wanted:
+ 100|                 return d
+ 101|     return same_name[0]
+ 102| 
+ 103| 
+ 104| def alternatives(devices: list[Device], name: str, hostapi: str = "") -> list[Device]:
+ 105|     """Rovnaké zariadenie cez iné host API - sem siahnuť, keď jedno dáva ticho."""
+ 106|     return [d for d in devices if d.name == name and d.hostapi != hostapi]
+ 107| 
+ 108| 
+ 109| def pick(devices: list[Device], name: str, hostapi: str = "") -> Device | None:
+ 110|     """Uložené zariadenie, inak systémový default príslušného smeru."""
+ 111|     found = find(devices, name, hostapi)
+ 112|     if found:
+ 113|         return found
+ 114|     if not devices:
+ 115|         return None
+ 116|     try:
+ 117|         kind = "input" if devices[0].is_input else "output"
+ 118|         default_idx = sd.default.device[0 if kind == "input" else 1]
+ 119|     except Exception:
+ 120|         default_idx = -1
+ 121|     for d in devices:
+ 122|         if d.index == default_idx:
+ 123|             return d
+ 124|     return devices[0]
+
+===== FILE: core/dsp.py (78 lines) =====
+   1| """Malé DSP pomôcky, ktoré potrebuje STT aj prehrávanie."""
+   2| from __future__ import annotations
+   3| 
+   4| import numpy as np
+   5| 
+   6| 
+   7| def peak(x: np.ndarray) -> float:
+   8|     if x is None or len(x) == 0:
+   9|         return 0.0
+  10|     return float(np.max(np.abs(np.asarray(x, dtype=np.float32))))
+  11| 
+  12| 
+  13| def resample_fft(x: np.ndarray, sr_in: int, sr_out: int) -> np.ndarray:
+  14|     """Prevzorkovanie cez spektrum - bez aliasov, pre pár sekúnd audia dosť rýchle.
+  15| 
+  16|     WASAPI v zdieľanom režime neprevzorkováva, takže bez tohto kroku sa
+  17|     24 kHz MP3 z Edge TTS na 48 kHz zariadení vôbec neotvorí.
+  18|     """
+  19|     x = np.asarray(x, dtype=np.float32).reshape(-1)
+  20|     if sr_in == sr_out or x.size == 0:
+  21|         return x
+  22|     n_in = x.size
+  23|     n_out = int(round(n_in * sr_out / sr_in))
+  24|     if n_out < 2:
+  25|         return np.zeros(0, dtype=np.float32)
+  26|     spec = np.fft.rfft(x)
+  27|     m = n_out // 2 + 1
+  28|     if m <= spec.size:
+  29|         spec_out = spec[:m]
+  30|     else:
+  31|         spec_out = np.zeros(m, dtype=np.complex128)
+  32|         spec_out[: spec.size] = spec
+  33|     y = np.fft.irfft(spec_out, n=n_out)
+  34|     return (y * (n_out / n_in)).astype(np.float32)
+  35| 
+  36| 
+  37| class StreamingResampler:
+  38|     """Priebežné prevzorkovanie po blokoch bez skokov na hraniciach.
+  39| 
+  40|     FFT prevzorkovanie berie každý blok ako samostatnú periódu, takže na
+  41|     spojoch blokov vzniká zlom (= klikanie). Tu sa interpoluje lineárne
+  42|     s fázou prenášanou medzi blokmi: spojitý výsledok, ~0,03 % chyby dĺžky.
+  43|     Na púhy presun zvuku (bypass) je to správna voľba; na STT sa používa
+  44|     `resample_fft` na celej výpovedi, kde je kvalita dôležitejšia.
+  45|     """
+  46| 
+  47|     def __init__(self, sr_in: int, sr_out: int) -> None:
+  48|         self.sr_in = int(sr_in)
+  49|         self.sr_out = int(sr_out)
+  50|         self.step = self.sr_in / float(self.sr_out) if self.sr_out else 1.0
+  51|         self.phase = 0.0
+  52|         self.prev = 0.0
+  53| 
+  54|     def process(self, block: np.ndarray) -> np.ndarray:
+  55|         block = np.asarray(block, dtype=np.float32).reshape(-1)
+  56|         if self.sr_in == self.sr_out:
+  57|             return block
+  58|         if block.size == 0:
+  59|             return block
+  60| 
+  61|         # x[0] = posledná vzorka minulého bloku, x[1:] = nový blok
+  62|         x = np.concatenate([np.array([self.prev], dtype=np.float32), block])
+  63|         last = x.size - 1
+  64|         count = int(np.floor((last - self.phase) / self.step)) + 1
+  65|         if count <= 0:
+  66|             self.phase -= last
+  67|             self.prev = float(block[-1])
+  68|             return np.zeros(0, dtype=np.float32)
+  69| 
+  70|         positions = self.phase + self.step * np.arange(count)
+  71|         positions = positions[positions <= last]
+  72|         out = np.interp(positions, np.arange(x.size, dtype=np.float64), x).astype(np.float32)
+  73| 
+  74|         # posun fázy podľa toho, koľko vzoriek sa naozaj vyrobilo (positions
+  75|         # sa filtrujú, takže count a len(positions) sa môžu líšiť o 1)
+  76|         self.phase = self.phase + len(positions) * self.step - last
+  77|         self.prev = float(block[-1])
+  78|         return out
+
+===== FILE: core/filters.py (84 lines) =====
+   1| """Filtre na výstup Whisperu.
+   2| 
+   3| Whisper na tichu, šume alebo hudbe rád „vymyslí" zdvorilostné frázy —
+   4| najčastejšie „Thank you for your attention", „Ďakujem", „Subtitles by…".
+   5| V hovore sa to prejaví ako nekonečné „Ďakujem → Thank you → Ďakujem".
+   6| 
+   7| Rozhoduje sa podľa **energie konkrétnej výpovede**:
+   8| - ticho/šum + známa fráza  -> halucinácia, zahodiť
+   9| - hlasná výpoveď            -> reč, nechať prejsť (aj keď je to „ďakujem")
+  10| - úlomky do 3 písmen        -> zahodiť vždy, nemá čo prekladať
+  11| """
+  12| from __future__ import annotations
+  13| 
+  14| import re
+  15| import unicodedata
+  16| 
+  17| #: frázy, ktoré Whisper vyrába na ticho/šum (normalizované: bez diakritiky, malé)
+  18| HALLUCINATIONS = {
+  19|     "thank you", "thanks", "thank you very much", "thank you for watching",
+  20|     "thank you for your attention", "thanks for watching", "please subscribe",
+  21|     "subscribe to my channel", "subtitles by", "subs by", "amara org",
+  22|     "you", "bye", "bye bye", "okay", "ok", "so", "yeah", "hmm", "mm",
+  23|     "dakujem", "dakujem za pozornost", "dakujem pekne", "dakujem vam",
+  24|     "dekuji", "titulky", "titulky vytvoril", "preklad", "prelozil",
+  25|     "prosim", "ahoj", "dobry den", "you mark", "it s", "the end", "and",
+  26| }
+  27| 
+  28| #: nad týmito hodnotami ide o skutočnú reč (na tomto stroji: reč peak ~0,2-0,3,
+  29| #: ticho a šum pod 0,01)
+  30| SPEECH_PEAK = 0.05
+  31| SPEECH_RMS = 0.008
+  32| 
+  33| _PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
+  34| _SPACES = re.compile(r"\s+")
+  35| 
+  36| 
+  37| def normalise(text: str) -> str:
+  38|     """Malé písmená, bez diakritiky a interpunkcie."""
+  39|     text = unicodedata.normalize("NFKD", text or "")
+  40|     text = "".join(ch for ch in text if not unicodedata.combining(ch))
+  41|     text = _PUNCT.sub(" ", text.lower())
+  42|     return _SPACES.sub(" ", text).strip()
+  43| 
+  44| 
+  45| def _content(text: str) -> str:
+  46|     """Bez jednopísmenkových úlomkov ("It's" -> "it")."""
+  47|     return " ".join(w for w in normalise(text).split() if len(w) > 1)
+  48| 
+  49| 
+  50| def is_tiny(text: str) -> bool:
+  51|     """Úlomky bez informácie ("S.", "It's", "ok") - zahadzujú sa vždy."""
+  52|     letters = sum(1 for ch in _content(text) if ch.isalpha())
+  53|     return letters < 3
+  54| 
+  55| 
+  56| def is_hallucination(text: str, peak: float | None = None,
+  57|                      rms: float | None = None) -> bool:
+  58|     """True = zahodiť výpoveď.
+  59| 
+  60|     Ak je známa fráza, ale výpoveď mala energiu reči, berie sa ako skutočná
+  61|     reč — inak by sa stratilo aj naozaj povedané „ďakujem".
+  62|     """
+  63|     if is_tiny(text):
+  64|         return True
+  65| 
+  66|     content = _content(text)
+  67|     if not content:
+  68|         return True
+  69| 
+  70|     quiet = True
+  71|     if peak is not None or rms is not None:
+  72|         loud = ((peak is not None and peak >= SPEECH_PEAK)
+  73|                 or (rms is not None and rms >= SPEECH_RMS))
+  74|         quiet = not loud
+  75|         if loud and content not in HALLUCINATIONS:
+  76|             return False           # hlasná a nezvyčajná veta = reč
+  77| 
+  78|     if content in HALLUCINATIONS:
+  79|         return quiet               # potichu = halucinácia, nahlas = skutočná veta
+  80| 
+  81|     words = content.split()
+  82|     if len(words) >= 6 and len(set(words)) <= 2:
+  83|         return True                # "thank you thank you thank you ..."
+  84|     return False
+
+===== FILE: core/stt.py (227 lines) =====
+   1| """Prepis reči: Groq Whisper (online) alebo lokálny faster-whisper.
+   2| 
+   3| Groq free tier má limit 20 požiadaviek za minútu — pri dvoch kanáloch a
+   4| krátkych vetách sa prekročí veľmi ľahko. Preto:
+   5| - token bucket pustí max ~18 požiadaviek/min (spoločný pre oba kanály),
+   6| - na HTTP 429 sa čaká podľa hlavičky `retry-after` a skúša sa znova,
+   7| - v režime `auto` sa po vyčerpaní limitu prepne na lokálny model
+   8|   (faster-whisper na CPU, bez kvót, ale pomalší a menej presný).
+   9| 
+  10| Z audia sa robí WAV v pamäti - žiadne dočasné súbory.
+  11| """
+  12| from __future__ import annotations
+  13| 
+  14| import io
+  15| import threading
+  16| import time
+  17| import wave
+  18| 
+  19| import numpy as np
+  20| import requests
+  21| 
+  22| from .dsp import resample_fft
+  23| from .settings import api_key
+  24| 
+  25| GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+  26| SUPPORTED_LANGS = {"sk", "en", "de", "cs"}
+  27| SAMPLE_RATE = 16000
+  28| MAX_PER_MINUTE = 18
+  29| 
+  30| 
+  31| class STTError(RuntimeError):
+  32|     pass
+  33| 
+  34| 
+  35| class RateLimited(STTError):
+  36|     """Limit vyčerpaný - dá sa skúsiť iný backend."""
+  37| 
+  38| 
+  39| def _normalise(mono: np.ndarray) -> np.ndarray:
+  40|     top = float(np.max(np.abs(mono))) if mono.size else 0.0
+  41|     if 0.0005 < top < 0.10:
+  42|         mono = mono * min(20.0, 0.5 / top)
+  43|     return np.clip(mono, -1.0, 1.0)
+  44| 
+  45| 
+  46| def to_wav_bytes(audio: np.ndarray, samplerate: int) -> bytes:
+  47|     """float32 mono -> 16 kHz 16-bit PCM WAV v pamäti (formát, ktorý Whisper čaká)."""
+  48|     mono = _normalise(resample_fft(np.asarray(audio, dtype=np.float32).reshape(-1),
+  49|                                    samplerate, SAMPLE_RATE))
+  50|     pcm16 = (mono * 32767.0).astype(np.int16)
+  51|     buf = io.BytesIO()
+  52|     with wave.open(buf, "wb") as wf:
+  53|         wf.setnchannels(1)
+  54|         wf.setsampwidth(2)
+  55|         wf.setframerate(SAMPLE_RATE)
+  56|         wf.writeframes(pcm16.tobytes())
+  57|     return buf.getvalue()
+  58| 
+  59| 
+  60| class TokenBucket:
+  61|     """Limit požiadaviek za minútu, spoločný pre všetky kanály v procese."""
+  62| 
+  63|     def __init__(self, per_minute: int = MAX_PER_MINUTE) -> None:
+  64|         self.per_minute = per_minute
+  65|         self._times: list[float] = []
+  66|         self._lock = threading.Lock()
+  67| 
+  68|     def set_limit(self, per_minute: int) -> None:
+  69|         """Free tier má 20 RPM, Developer 400 RPM - limit podľa plánu."""
+  70|         with self._lock:
+  71|             self.per_minute = max(1, int(per_minute))
+  72|             self._times = []
+  73| 
+  74|     def acquire(self, timeout: float = 25.0) -> bool:
+  75|         deadline = time.monotonic() + timeout
+  76|         while True:
+  77|             with self._lock:
+  78|                 now = time.monotonic()
+  79|                 self._times = [t for t in self._times if now - t < 60.0]
+  80|                 if len(self._times) < self.per_minute:
+  81|                     self._times.append(now)
+  82|                     return True
+  83|                 wait = 60.0 - (now - self._times[0])
+  84|             # ak by cakanie presiahlo deadline, je lepsie sa vzdat hned
+  85|             # (volajuci prepne na lokalny model); inak sa skratka dockaj
+  86|             if time.monotonic() + wait > deadline:
+  87|                 return False
+  88|             time.sleep(max(0.05, min(1.0, wait)))
+  89| 
+  90| 
+  91| BUCKET = TokenBucket()
+  92| 
+  93| 
+  94| class GroqSTT:
+  95|     def __init__(self, key: str | None = None, model: str = "whisper-large-v3-turbo",
+  96|                  timeout: int = 60) -> None:
+  97|         self.key = (key if key is not None else api_key("GROQ_API_KEY")).strip()
+  98|         self.model = model
+  99|         self.timeout = timeout
+ 100| 
+ 101|     def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+ 102|         if not self.key:
+ 103|             raise STTError("Chýba GROQ_API_KEY (doplň ho do .env v koreni projektu).")
+ 104|         wav = to_wav_bytes(audio, samplerate)
+ 105|         if len(wav) <= 44:
+ 106|             raise STTError("Nahrávka je prázdna.")
+ 107|         if not BUCKET.acquire():
+ 108|             raise RateLimited("Groq limit 20/min vyčerpaný.")
+ 109| 
+ 110|         # verbose_json nesie no_speech_prob a avg_logprob - podla nich sa daju
+ 111|         # zahodit segmenty, ktore Whisper vymyslel na sume
+ 112|         data = {"model": self.model, "response_format": "verbose_json", "temperature": "0"}
+ 113|         if language in SUPPORTED_LANGS:
+ 114|             data["language"] = language
+ 115| 
+ 116|         for attempt in range(3):
+ 117|             try:
+ 118|                 res = requests.post(
+ 119|                     GROQ_URL,
+ 120|                     headers={"Authorization": f"Bearer {self.key}",
+ 121|                              "User-Agent": "live-voice-translator/1.0"},
+ 122|                     files={"file": ("audio.wav", wav, "audio/wav")},
+ 123|                     data=data,
+ 124|                     timeout=self.timeout,
+ 125|                 )
+ 126|             except requests.RequestException as exc:
+ 127|                 raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
+ 128| 
+ 129|             if res.status_code == 200:
+ 130|                 return self._parse(res)
+ 131|             if res.status_code == 429:
+ 132|                 if attempt == 2:
+ 133|                     raise RateLimited("Groq 429: limit vyčerpaný.")
+ 134|                 header = res.headers.get("retry-after")
+ 135|                 try:
+ 136|                     wait = float(str(header).rstrip("s")) if header else 5.0
+ 137|                 except ValueError:
+ 138|                     wait = 5.0
+ 139|                 time.sleep(max(1.0, min(wait, 10.0)))
+ 140|                 continue
+ 141|             raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
+ 142|         raise RateLimited("Groq 429: limit vyčerpaný.")
+ 143| 
+ 144|     @staticmethod
+ 145|     def _parse(response) -> str:
+ 146|         """Poskladá text zo segmentov; tie s vysokým no_speech_prob zahodí."""
+ 147|         try:
+ 148|             payload = response.json()
+ 149|         except ValueError:
+ 150|             return response.text.strip()
+ 151|         segments = payload.get("segments") or []
+ 152|         if not segments:
+ 153|             return (payload.get("text") or "").strip()
+ 154|         keep: list[str] = []
+ 155|         for seg in segments:
+ 156|             text = (seg.get("text") or "").strip()
+ 157|             if not text:
+ 158|                 continue
+ 159|             if float(seg.get("no_speech_prob") or 0.0) > 0.55:
+ 160|                 continue
+ 161|             if float(seg.get("avg_logprob") or 0.0) < -1.0:
+ 162|                 continue
+ 163|             keep.append(text)
+ 164|         return " ".join(keep).strip()
+ 165| 
+ 166| 
+ 167| class LocalSTT:
+ 168|     """faster-whisper na CPU - bez kvót, prvý beh načíta model (~5 s)."""
+ 169| 
+ 170|     _model = None
+ 171|     _lock = threading.Lock()
+ 172|     #: ctranslate2 nie je bezpečné volať z dvoch vlákien naraz
+ 173|     _transcribe_lock = threading.Lock()
+ 174| 
+ 175|     def __init__(self, size: str = "small", threads: int = 4) -> None:
+ 176|         self.size = size
+ 177|         self.threads = threads
+ 178| 
+ 179|     def _load(self):
+ 180|         from faster_whisper import WhisperModel
+ 181|         with LocalSTT._lock:
+ 182|             if LocalSTT._model is None:
+ 183|                 LocalSTT._model = WhisperModel(self.size, device="cpu",
+ 184|                                                compute_type="int8", cpu_threads=self.threads)
+ 185|             return LocalSTT._model
+ 186| 
+ 187|     def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+ 188|         model = self._load()
+ 189|         samples = _normalise(resample_fft(np.asarray(audio, dtype=np.float32).reshape(-1),
+ 190|                                           samplerate, SAMPLE_RATE))
+ 191|         if samples.size < SAMPLE_RATE * 0.2:
+ 192|             return ""
+ 193|         # POZOR: transcribe() vracia lenivý generátor - skutočná práca
+ 194|         # (ctranslate2) prebieha až pri iterácii, preto musí byť iterácia
+ 195|         # vnútri zámku, inak dve vlákna volajú model naraz
+ 196|         with LocalSTT._transcribe_lock:
+ 197|             segments, _ = model.transcribe(
+ 198|                 samples, language=language if language in SUPPORTED_LANGS else None,
+ 199|                 beam_size=1, vad_filter=True, condition_on_previous_text=False)
+ 200|             return " ".join(seg.text.strip() for seg in segments).strip()
+ 201| 
+ 202| 
+ 203| class STTEngine:
+ 204|     """`auto`: Groq, pri 429 lokálny model. `groq` / `local` vynútené."""
+ 205| 
+ 206|     def __init__(self, provider: str = "auto", model_size: str = "small",
+ 207|                  max_per_minute: int | None = None) -> None:
+ 208|         self.provider = provider
+ 209|         if max_per_minute:
+ 210|             BUCKET.set_limit(max_per_minute)
+ 211|         self.groq = GroqSTT()
+ 212|         self.local = LocalSTT(model_size) if provider in ("auto", "local") else None
+ 213|         self.last_backend = "groq"
+ 214| 
+ 215|     def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+ 216|         if self.provider == "local" and self.local is not None:
+ 217|             self.last_backend = "local"
+ 218|             return self.local.transcribe(audio, samplerate, language)
+ 219|         try:
+ 220|             text = self.groq.transcribe(audio, samplerate, language)
+ 221|             self.last_backend = "groq"
+ 222|             return text
+ 223|         except RateLimited:
+ 224|             if self.provider == "auto" and self.local is not None:
+ 225|                 self.last_backend = "local"
+ 226|                 return self.local.transcribe(audio, samplerate, language)
+ 227|             raise
+
+===== FILE: core/translate.py (82 lines) =====
+   1| """Preklad textu cez DeepSeek chat completions."""
+   2| from __future__ import annotations
+   3| 
+   4| import re
+   5| 
+   6| import requests
+   7| 
+   8| from .settings import LANGS, api_key
+   9| 
+  10| BASE_URL = "https://api.deepseek.com/v1"
+  11| MODEL = "deepseek-chat"
+  12| 
+  13| 
+  14| class TranslateError(RuntimeError):
+  15|     pass
+  16| 
+  17| 
+  18| def _clean(text: str) -> str:
+  19|     text = text.strip()
+  20|     # model občas zabalí odpoveď do úvodzoviek alebo pridá "Translation:"
+  21|     text = re.sub(r"^(translation|preklad)\s*:\s*", "", text, flags=re.IGNORECASE)
+  22|     if len(text) > 1 and text[0] in "\"„“'" and text[-1] in "\"“”'":
+  23|         text = text[1:-1].strip()
+  24|     return text
+  25| 
+  26| 
+  27| class DeepSeekTranslator:
+  28|     SYSTEM = (
+  29|         "You are a simultaneous interpreter. Translate the user's text from {src} to {tgt}. "
+  30|         "Keep the meaning, tone and named entities exactly. Output ONLY the translation - "
+  31|         "no quotes, no notes, no explanations. If the text is already in {tgt}, return it unchanged. "
+  32|         "Never answer the content, never add anything."
+  33|     )
+  34| 
+  35|     def __init__(self, key: str | None = None, base_url: str = BASE_URL, model: str = MODEL, timeout: int = 20):
+  36|         self.key = (key if key is not None else api_key("DEEPSEEK_API_KEY")).strip()
+  37|         self.base_url = base_url.rstrip("/")
+  38|         self.model = model
+  39|         self.timeout = timeout
+  40| 
+  41|     def translate(self, text: str, src: str = "sk", tgt: str = "en") -> str:
+  42|         text = (text or "").strip()
+  43|         if not text:
+  44|             return ""
+  45|         if not self.key:
+  46|             raise TranslateError("Chýba DEEPSEEK_API_KEY (doplň ho do .env v koreni projektu).")
+  47| 
+  48|         payload = {
+  49|             "model": self.model,
+  50|             "messages": [
+  51|                 {
+  52|                     "role": "system",
+  53|                     "content": self.SYSTEM.format(
+  54|                         src=LANGS.get(src, src), tgt=LANGS.get(tgt, tgt)
+  55|                     ),
+  56|                 },
+  57|                 {"role": "user", "content": text},
+  58|             ],
+  59|             "temperature": 0.2,
+  60|             "max_tokens": 800,
+  61|             "stream": False,
+  62|         }
+  63|         try:
+  64|             res = requests.post(
+  65|                 f"{self.base_url}/chat/completions",
+  66|                 headers={
+  67|                     "Content-Type": "application/json",
+  68|                     "Authorization": f"Bearer {self.key}",
+  69|                 },
+  70|                 json=payload,
+  71|                 timeout=self.timeout,
+  72|             )
+  73|         except requests.RequestException as exc:
+  74|             raise TranslateError(f"Preklad: spojenie zlyhalo ({exc})") from exc
+  75| 
+  76|         if res.status_code != 200:
+  77|             raise TranslateError(f"Preklad HTTP {res.status_code}: {res.text[:200]}")
+  78|         try:
+  79|             content = res.json()["choices"][0]["message"]["content"]
+  80|         except (KeyError, IndexError, ValueError) as exc:
+  81|             raise TranslateError("Preklad: nečakaná odpoveď API.") from exc
+  82|         return _clean(content)
+
+===== FILE: core/tts.py (115 lines) =====
+   1| """Syntéza hlasu cez Edge TTS a prehratie na zvolené výstupné zariadenie.
+   2| 
+   3| Edge TTS vracia MP3 24 kHz; WASAPI v zdieľanom režime neprevzorkováva, preto
+   4| sa pred prehratím zisťujú podporované parametre zariadenia a vzorky sa
+   5| prevzorkujú na jeho natívnu frekvenciu. Inak `Invalid sample rate`.
+   6| """
+   7| from __future__ import annotations
+   8| 
+   9| import asyncio
+  10| import io
+  11| import time
+  12| 
+  13| import edge_tts
+  14| import numpy as np
+  15| import sounddevice as sd
+  16| import soundfile as sf
+  17| 
+  18| from .dsp import resample_fft
+  19| 
+  20| 
+  21| class TTSError(RuntimeError):
+  22|     pass
+  23| 
+  24| 
+  25| async def _collect(text: str, voice: str, rate: str, volume: str) -> bytes:
+  26|     communicate = edge_tts.Communicate(text, voice, rate=rate, volume=volume)
+  27|     chunks: list[bytes] = []
+  28|     async for chunk in communicate.stream():
+  29|         if chunk.get("type") == "audio" and chunk.get("data"):
+  30|             chunks.append(chunk["data"])
+  31|     return b"".join(chunks)
+  32| 
+  33| 
+  34| def synthesize(text: str, voice: str, rate: str = "+0%", volume: str = "+0%") -> bytes:
+  35|     """Text -> MP3 bajty (bez dočasných súborov).
+  36| 
+  37|     Edge TTS občas zatvorí spojenie (1006 / NoAudioReceived). Jeden pokus
+  38|     navyše je lacnejší než stratená veta v hovore.
+  39|     """
+  40|     text = (text or "").strip()
+  41|     if not text:
+  42|         raise TTSError("Nie je čo syntetizovať (prázdny text).")
+  43|     last: Exception | None = None
+  44|     for attempt in range(3):
+  45|         try:
+  46|             audio = asyncio.run(_collect(text, voice, rate, volume))
+  47|             if audio:
+  48|                 return audio
+  49|             last = TTSError("TTS nevrátilo žiadne audio.")
+  50|         except Exception as exc:  # sieť, 1006, NoAudioReceived
+  51|             last = exc
+  52|         time.sleep(0.35 * (attempt + 1))
+  53|     raise TTSError(f"TTS zlyhalo: {last}")
+  54| 
+  55| 
+  56| def decode(mp3: bytes) -> tuple[np.ndarray, int]:
+  57|     data, sr = sf.read(io.BytesIO(mp3), dtype="float32", always_2d=True)
+  58|     mono = data.mean(axis=1)
+  59|     return mono.astype(np.float32), int(sr)
+  60| 
+  61| 
+  62| def _fit_rate(samples: np.ndarray, samplerate: int, device: int | None) -> tuple[np.ndarray, int]:
+  63|     """Vráti vzorky a frekvenciu, ktorú zariadenie naozaj prijme."""
+  64|     try:
+  65|         sd.check_output_settings(device=device, samplerate=samplerate,
+  66|                                  channels=1, dtype="float32")
+  67|         return samples, samplerate
+  68|     except Exception:
+  69|         pass
+  70|     if device is None:
+  71|         return samples, samplerate
+  72|     try:
+  73|         native = int(sd.query_devices(device)["default_samplerate"])
+  74|     except Exception:
+  75|         return samples, samplerate
+  76|     if native == samplerate or native <= 0:
+  77|         return samples, samplerate
+  78|     return resample_fft(samples, samplerate, native), native
+  79| 
+  80| 
+  81| def play(data: np.ndarray, samplerate: int, device: int | None, gain: float = 1.0) -> float:
+  82|     """Prehratie na konkrétne zariadenie; vráti trvanie v sekundách.
+  83| 
+  84|     Každé prehratie má vlastný OutputStream. `sd.play()` je globálny stav
+  85|     (jedno prehrávanie v procese) a pri dvoch kanáloch naraz padal.
+  86|     """
+  87|     samples = np.asarray(data, dtype=np.float32).reshape(-1)
+  88|     if gain != 1.0:
+  89|         samples = np.clip(samples * float(gain), -1.0, 1.0)
+  90|     samples, samplerate = _fit_rate(samples, samplerate, device)
+  91|     try:
+  92|         with sd.OutputStream(device=device, samplerate=samplerate, channels=1,
+  93|                              dtype="float32") as out:
+  94|             out.write(np.ascontiguousarray(samples.reshape(-1, 1), dtype=np.float32))
+  95|     except Exception as exc:
+  96|         raise TTSError(f"Prehratie na zariadenie {device} zlyhalo: {exc}") from exc
+  97|     return len(samples) / float(samplerate) if samplerate else 0.0
+  98| 
+  99| 
+ 100| def speak(text: str, voice: str, device: int | None, gain: float = 1.0,
+ 101|           rate: str = "+0%") -> tuple[np.ndarray, int]:
+ 102|     """Syntéza + prehratie; vráti (vzorky, frekvenciu) pre prípadné ďalšie použitie."""
+ 103|     mp3 = synthesize(text, voice, rate=rate)
+ 104|     samples, sr = decode(mp3)
+ 105|     play(samples, sr, device, gain=gain)
+ 106|     return samples, sr
+ 107| 
+ 108| 
+ 109| def beep(device: int | None, freq: float = 880.0, ms: int = 130, gain: float = 0.25) -> None:
+ 110|     """Krátky tón - sluchová značka „nahrávam" / „koniec", aby človek nemusel
+ 111|     pozerať na konzolu a vedel, kedy má prestať hovoriť."""
+ 112|     sr = 48000
+ 113|     n = max(1, sr * ms // 1000)
+ 114|     tone = 0.5 * np.sin(2 * np.pi * freq * np.arange(n) / sr) * np.hanning(n)
+ 115|     play(tone.astype(np.float32), sr, device, gain=gain)
+
+===== FILE: core/listen.py (172 lines) =====
+   1| """Priebežné počúvanie vstupu (protistrana z hovoru) s detekciou reči.
+   2| 
+   3| PTT sa na tento smer nehodí: druhý človek hovorí kedy chce. Preto sa vstup
+   4| člení na výpovede podľa energie - reč začína, keď úroveň vyskočí nad šumové
+   5| dno, a končí, keď je ticho dosť dlho (alebo keď výpoveď prekročí maximum).
+   6| 
+   7| Vstup môže byť:
+   8| - mikrofón / virtuálny kábel cez sounddevice (`device`)
+   9| - WASAPI loopback ľubovoľného reproduktora cez `core.loopback.LoopbackStream`
+  10|   (`source`) - netreba druhý kábel, stačí počúvať výstup, na ktorý hrá Teams.
+  11| """
+  12| from __future__ import annotations
+  13| 
+  14| import threading
+  15| import time
+  16| from dataclasses import dataclass
+  17| from typing import Callable
+  18| 
+  19| import numpy as np
+  20| import sounddevice as sd
+  21| 
+  22| 
+  23| @dataclass
+  24| class Utterance:
+  25|     """Jedna súvislá rečová pasáž z počúvaného vstupu."""
+  26|     audio: np.ndarray
+  27|     samplerate: int
+  28|     peak: float
+  29|     rms: float = 0.0
+  30| 
+  31|     @property
+  32|     def duration(self) -> float:
+  33|         return len(self.audio) / float(self.samplerate) if self.samplerate else 0.0
+  34| 
+  35| 
+  36| class Listener:
+  37|     """Blokujúci cyklus: čítaj bloky, skladaj výpovede, volaj `on_utterance`."""
+  38| 
+  39|     def __init__(self, device: int | None = None, samplerate: int | None = None,
+  40|                  min_speech: float = 0.35, silence_end: float = 0.55,
+  41|                  max_len: float = 12.0, pre_roll: float = 0.30,
+  42|                  block: float = 0.05, floor_floor: float = 0.006,
+  43|                  rel: float = 3.0, source=None, floor_rms: float = 0.004,
+  44|                  rel_rms: float = 2.5):
+  45|         self.device = device
+  46|         self.source = source           # napr. LoopbackStream; inak mikrofón
+  47|         if samplerate:
+  48|             self.samplerate = int(samplerate)
+  49|         elif source is not None:
+  50|             self.samplerate = int(source.samplerate)
+  51|         else:
+  52|             self.samplerate = int(sd.query_devices(device)["default_samplerate"])
+  53|         self.min_speech = min_speech
+  54|         self.silence_end = silence_end
+  55|         self.max_len = max_len
+  56|         self.pre_roll = pre_roll
+  57|         self.block = block
+  58|         self.floor_floor = floor_floor
+  59|         self.rel = rel
+  60|         self.floor_rms = floor_rms
+  61|         self.rel_rms = rel_rms
+  62|         self.stop_event = threading.Event()
+  63|         self._mute_until = 0.0
+  64|         self.last_peak = 0.0
+  65|         self.state = "idle"          # idle | speech | paused
+  66|         # stav členenia (aby prežil aj výmenu zdroja)
+  67|         self._buffer: list[np.ndarray] = []
+  68|         self._speech_len = 0.0
+  69|         self._silence = 0.0
+  70|         self._speaking = False
+  71|         self._noise = floor_floor
+  72|         self._noise_rms = floor_floor
+  73| 
+  74|     # --- ovládanie
+  75|     def stop(self) -> None:
+  76|         self.stop_event.set()
+  77| 
+  78|     def mute_for(self, seconds: float) -> None:
+  79|         """Počas prehrávania vlastného prekladu nepočúvaj (inak sa nahrá sám)."""
+  80|         self._mute_until = max(self._mute_until, time.monotonic() + float(seconds))
+  81| 
+  82|     def apply_params(self, **kwargs) -> None:
+  83|         """Zmena citlivosti za behu (parametre sa čítajú v každom cykle)."""
+  84|         for key, value in kwargs.items():
+  85|             if hasattr(self, key) and value is not None:
+  86|                 setattr(self, key, value)
+  87| 
+  88|     # --- hlavný cyklus
+  89|     def run(self, on_utterance: Callable[[Utterance], None],
+  90|             on_level: Callable[[float, str], None] | None = None) -> None:
+  91|         n = max(1, int(self.samplerate * self.block))
+  92|         if self.source is not None:
+  93|             self.source.start()
+  94|             try:
+  95|                 while not self.stop_event.is_set():
+  96|                     block = self.source.read(n)
+  97|                     if block.size:
+  98|                         self._feed(block, on_utterance, on_level)
+  99|             finally:
+ 100|                 self.source.close()
+ 101|             return
+ 102| 
+ 103|         with sd.InputStream(device=self.device, channels=1, samplerate=self.samplerate,
+ 104|                             dtype="float32", blocksize=n) as stream:
+ 105|             while not self.stop_event.is_set():
+ 106|                 block, _ = stream.read(n)
+ 107|                 self._feed(block.reshape(-1).astype(np.float32), on_utterance, on_level)
+ 108| 
+ 109|     def _feed(self, mono: np.ndarray, on_utterance, on_level) -> None:
+ 110|         n_expected = max(1, int(self.samplerate * self.block))
+ 111|         dur = len(mono) / float(self.samplerate)
+ 112|         # zdroj môže vrátiť viac vzoriek naraz - spracuj po blokoch
+ 113|         if len(mono) > n_expected * 1.5:
+ 114|             step = n_expected
+ 115|             # aj posledný neúplný kus sa musí spracovať, inak sa audio
+ 116|             # v každom väčšom bloku o pár vzoriek skráti
+ 117|             for start in range(0, len(mono), step):
+ 118|                 self._feed(mono[start:start + step], on_utterance, on_level)
+ 119|             return
+ 120| 
+ 121|         peak = float(np.abs(mono).max()) if mono.size else 0.0
+ 122|         rms = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
+ 123|         self.last_peak = peak
+ 124| 
+ 125|         if time.monotonic() < self._mute_until:
+ 126|             self._buffer.clear()
+ 127|             self._speaking = False
+ 128|             self._speech_len = 0.0
+ 129|             self.state = "paused"
+ 130|             if on_level:
+ 131|                 on_level(peak, "paused")
+ 132|             return
+ 133| 
+ 134|         # reč musí mať energiu (RMS), nie len jeden ostrý peak - inak prejde
+ 135|         # klikanie a Whisper na šume halucinuje ("Thank you for your attention")
+ 136|         thr_peak = max(self.floor_floor, self._noise * self.rel)
+ 137|         thr_rms = max(self.floor_rms, self._noise_rms * self.rel_rms)
+ 138|         loud = peak >= thr_peak and rms >= thr_rms
+ 139|         keep = max(1, int(self.pre_roll / self.block))
+ 140| 
+ 141|         if not self._speaking:
+ 142|             self._buffer.append(mono)
+ 143|             if len(self._buffer) > keep:
+ 144|                 self._buffer = self._buffer[-keep:]
+ 145|             if not loud:
+ 146|                 self._noise = 0.98 * self._noise + 0.02 * peak
+ 147|                 self._noise_rms = 0.98 * self._noise_rms + 0.02 * rms
+ 148|             if loud:
+ 149|                 self._speaking = True
+ 150|                 self._speech_len = dur
+ 151|                 self._silence = 0.0
+ 152|                 self.state = "speech"
+ 153|         else:
+ 154|             self._buffer.append(mono)
+ 155|             self._speech_len += dur
+ 156|             self._silence = 0.0 if loud else self._silence + dur
+ 157|             self.state = "speech"
+ 158|             if self._silence >= self.silence_end or self._speech_len >= self.max_len:
+ 159|                 audio = np.concatenate(self._buffer).reshape(-1)
+ 160|                 self._buffer = []
+ 161|                 self._speaking = False
+ 162|                 utterance = Utterance(
+ 163|                     audio=audio, samplerate=self.samplerate,
+ 164|                     peak=float(np.abs(audio).max()) if audio.size else 0.0,
+ 165|                     rms=float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0)
+ 166|                 self._speech_len = 0.0
+ 167|                 self._silence = 0.0
+ 168|                 self.state = "idle"
+ 169|                 if utterance.duration >= self.min_speech:
+ 170|                     on_utterance(utterance)
+ 171|         if on_level:
+ 172|             on_level(peak, self.state)
+
+===== FILE: core/loopback.py (113 lines) =====
+   1| """WASAPI loopback: zachytenie zvuku z výstupného zariadenia bez kábla.
+   2| 
+   3| Windows umožňuje čítať to, čo zariadenie prehráva (loopback). Vďaka tomu
+   4| netreba druhý virtuálny kábel: appka jednoducho počúva ten istý výstup,
+   5| na ktorý hrá Teams.
+   6| 
+   7| Používa `soundcard` (Media Foundation). PortAudio/sounddevice loopback
+   8| nepodporuje, preto sú tu dve rôzne cesty k zvuku (mikrofón vs. loopback).
+   9| """
+  10| from __future__ import annotations
+  11| 
+  12| import queue
+  13| import threading
+  14| import warnings
+  15| 
+  16| import numpy as np
+  17| 
+  18| try:
+  19|     import soundcard as sc
+  20|     try:
+  21|         from soundcard import SoundcardRuntimeWarning
+  22|         warnings.filterwarnings("ignore", category=SoundcardRuntimeWarning)
+  23|     except Exception:
+  24|         warnings.filterwarnings("ignore", message=".*data discontinuity.*")
+  25| except Exception:  # pragma: no cover
+  26|     sc = None
+  27| 
+  28| BLOCK = 1024
+  29| 
+  30| 
+  31| def speakers() -> list[str]:
+  32|     """Názvy reproduktorov, z ktorých sa dá čítať loopback."""
+  33|     if sc is None:
+  34|         return []
+  35|     try:
+  36|         return [s.name for s in sc.all_speakers()]
+  37|     except Exception:
+  38|         return []
+  39| 
+  40| 
+  41| def available() -> bool:
+  42|     return sc is not None and bool(speakers())
+  43| 
+  44| 
+  45| class LoopbackStream:
+  46|     """Čítanie zvuku, ktorý práve hrá zvolený reproduktor."""
+  47| 
+  48|     def __init__(self, speaker_name: str, block: int = BLOCK):
+  49|         if sc is None:
+  50|             raise RuntimeError("Chýba knižnica 'soundcard' (pip install soundcard).")
+  51|         self.speaker = speaker_name
+  52|         self.name = f"{speaker_name} [Loopback]"
+  53|         self.block = block
+  54|         self._mic = sc.get_microphone(id=str(speaker_name), include_loopback=True)
+  55|         self._rec = self._mic.recorder(samplerate=48000, channels=2)
+  56|         self.samplerate = int(self._rec.samplerate)
+  57|         self._q: queue.Queue = queue.Queue(maxsize=64)
+  58|         self._stop = threading.Event()
+  59|         self._thread: threading.Thread | None = None
+  60|         self._error: Exception | None = None
+  61| 
+  62|     def start(self) -> None:
+  63|         self._rec.__enter__()
+  64|         self._thread = threading.Thread(target=self._run, daemon=True)
+  65|         self._thread.start()
+  66| 
+  67|     def _run(self) -> None:
+  68|         while not self._stop.is_set():
+  69|             try:
+  70|                 data = self._rec.record(numframes=self.block)
+  71|             except Exception as exc:
+  72|                 # odpojené zariadenie: chybu si odlož, inak kanál
+  73|                 # "beží" navždy a len ticho vracia prázdne vzorky
+  74|                 self._error = exc
+  75|                 break
+  76|             mono = np.asarray(data, dtype=np.float32).mean(axis=1)
+  77|             try:
+  78|                 self._q.put_nowait(mono)
+  79|             except queue.Full:
+  80|                 try:
+  81|                     self._q.get_nowait()
+  82|                     self._q.put_nowait(mono)
+  83|                 except Exception:
+  84|                     pass
+  85| 
+  86|     def read(self, n: int) -> np.ndarray:
+  87|         if self._error is not None:
+  88|             raise RuntimeError(f"Loopback {self.speaker} zlyhal: {self._error}")
+  89|         out: list[np.ndarray] = []
+  90|         need = n
+  91|         while need > 0:
+  92|             try:
+  93|                 block = self._q.get(timeout=0.2)
+  94|             except queue.Empty:
+  95|                 break
+  96|             out.append(block)
+  97|             need -= len(block)
+  98|         if not out:
+  99|             return np.zeros(0, dtype=np.float32)
+ 100|         return np.concatenate(out).astype(np.float32)
+ 101| 
+ 102|     def close(self) -> None:
+ 103|         self._stop.set()
+ 104|         if self._thread is not None:
+ 105|             self._thread.join(timeout=3.0)
+ 106|         # __exit__ uvoľňuje WASAPI/COM objekt; ak record() ešte blokuje,
+ 107|         # uvoľnenie za jeho chrbtom zhodí proces alebo vráti COM chybu
+ 108|         if self._thread is not None and self._thread.is_alive():
+ 109|             return
+ 110|         try:
+ 111|             self._rec.__exit__(None, None, None)
+ 112|         except Exception:
+ 113|             pass
+
+===== FILE: core/pipeline.py (158 lines) =====
+   1| """Reťazec PTT -> STT -> preklad -> TTS -> výstup.
+   2| 
+   3| Trieda je synchrónna a beží v pracovnom vlákne; o vlákna a signály sa stará
+   4| volajúci (GUI alebo CLI). Každý krok hlási priebeh cez `emit(stage, text)`.
+   5| """
+   6| from __future__ import annotations
+   7| 
+   8| import threading
+   9| import time
+  10| from dataclasses import dataclass, field
+  11| from typing import Callable
+  12| 
+  13| import numpy as np
+  14| 
+  15| from . import dsp
+  16| from . import tts as tts_mod
+  17| from .filters import is_hallucination
+  18| from .settings import load_config, voice_lang
+  19| from .stt import STTEngine, STTError
+  20| from .translate import DeepSeekTranslator, TranslateError
+  21| from .tts import TTSError
+  22| 
+  23| Emit = Callable[[str, str], None]
+  24| 
+  25| 
+  26| @dataclass
+  27| class Result:
+  28|     text: str = ""
+  29|     translation: str = ""
+  30|     duration: float = 0.0
+  31|     t_stt: float = 0.0
+  32|     t_mt: float = 0.0
+  33|     t_tts: float = 0.0
+  34|     t_play: float = 0.0
+  35|     bypassed: bool = False
+  36|     warnings: list[str] = field(default_factory=list)
+  37| 
+  38|     @property
+  39|     def total(self) -> float:
+  40|         return self.t_stt + self.t_mt + self.t_tts
+  41| 
+  42| 
+  43| def _noop(stage: str, text: str) -> None:
+  44|     return None
+  45| 
+  46| 
+  47| class VoicePipeline:
+  48|     #: pod týmto trvaním nahrávky sa nič nespracúva (klik namiesto reči)
+  49|     MIN_SECONDS = 0.25
+  50|     #: pod týmto peakom je nahrávka ticho
+  51|     SILENCE_PEAK = 0.0015
+  52| 
+  53|     def __init__(self, stt: STTEngine | None = None, translator: DeepSeekTranslator | None = None,
+  54|                  min_seconds: float | None = None):
+  55|         cfg = load_config()
+  56|         self.stt = stt or STTEngine(provider=cfg.get("stt_provider", "auto"),
+  57|                                     max_per_minute=int(cfg.get("stt_max_per_minute", 18)))
+  58|         self.filter_hallucinations = bool(cfg.get("stt_filter_hallucinations", True))
+  59|         self._last_backend = "groq"
+  60|         self._backend_lock = threading.Lock()
+  61|         self.translator = translator or DeepSeekTranslator()
+  62|         if min_seconds is not None:
+  63|             self.MIN_SECONDS = float(min_seconds)
+  64| 
+  65|     def process(self, audio: np.ndarray, samplerate: int, src_lang: str, voice: str,
+  66|                 out_device: int | None, bypass: bool = False, emit: Emit | None = None,
+  67|                 gain: float = 1.0, play_audio: bool = True,
+  68|                 on_play: Callable[[float], None] | None = None) -> Result:
+  69|         emit = emit or _noop
+  70|         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+  71|         res = Result()
+  72|         res.duration = len(audio) / float(samplerate) if samplerate else 0.0
+  73| 
+  74|         if res.duration < self.MIN_SECONDS:
+  75|             res.warnings.append(f"Nahrávka je príliš krátka ({res.duration:.2f} s).")
+  76|             emit("warn", res.warnings[-1])
+  77|             return res
+  78|         if dsp.peak(audio) < self.SILENCE_PEAK:
+  79|             res.warnings.append("Nahrávka je ticho (skontroluj mikrofón a úroveň vstupu).")
+  80|             emit("warn", res.warnings[-1])
+  81|             return res
+  82| 
+  83|         if bypass:
+  84|             emit("play", "Bypass: prehrávam pôvodný zvuk bez prekladu")
+  85|             t0 = time.perf_counter()
+  86|             res.t_play = tts_mod.play(audio, samplerate, out_device, gain=gain)
+  87|             res.bypassed = True
+  88|             emit("done", f"Bypass hotový ({time.perf_counter() - t0:.2f} s)")
+  89|             return res
+  90| 
+  91|         emit("stt", "Prepisujem reč (Groq Whisper)…")
+  92|         t0 = time.perf_counter()
+  93|         try:
+  94|             res.text = self.stt.transcribe(audio, samplerate, language=src_lang)
+  95|         except STTError as exc:
+  96|             emit("error", str(exc))
+  97|             res.warnings.append(str(exc))
+  98|             return res
+  99|         res.t_stt = time.perf_counter() - t0
+ 100|         backend = getattr(self.stt, "last_backend", "groq")
+ 101|         with self._backend_lock:                 # pipeline je zdieľaný oboma kanálmi
+ 102|             changed = backend != self._last_backend
+ 103|             if changed:
+ 104|                 self._last_backend = backend
+ 105|         if changed:
+ 106|             emit("warn", "Groq limit vyčerpaný – prepis beží lokálne (pomalšie, menej presné)."
+ 107|                  if backend == "local" else "Prepis späť na Groq.")
+ 108|         if not res.text or len(res.text.strip()) < 2:
+ 109|             res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
+ 110|             emit("warn", res.warnings[-1])
+ 111|             return res
+ 112|         if self.filter_hallucinations:
+ 113|             peak = dsp.peak(audio)
+ 114|             rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+ 115|             if is_hallucination(res.text, peak=peak, rms=rms):
+ 116|                 res.warnings.append(
+ 117|                     f"Zahodené (energia peak {peak:.3f}, rms {rms:.4f}): „{res.text[:40]}\"")
+ 118|                 emit("warn", res.warnings[-1])
+ 119|                 res.text = ""
+ 120|                 return res
+ 121|         emit("stt", f"[{src_lang.upper()}] {res.text}")
+ 122| 
+ 123|         tgt = voice_lang(voice)
+ 124|         emit("mt", f"Prekladám {src_lang} → {tgt}…")
+ 125|         t0 = time.perf_counter()
+ 126|         try:
+ 127|             res.translation = self.translator.translate(res.text, src_lang, tgt)
+ 128|         except TranslateError as exc:
+ 129|             emit("error", str(exc))
+ 130|             res.warnings.append(str(exc))
+ 131|             return res
+ 132|         res.t_mt = time.perf_counter() - t0
+ 133|         if not res.translation:
+ 134|             res.warnings.append("Preklad je prázdny.")
+ 135|             emit("warn", res.warnings[-1])
+ 136|             return res
+ 137|         emit("mt", f"[{tgt.upper()}] {res.translation}")
+ 138| 
+ 139|         emit("tts", f"Syntetizujem hlas {voice}…")
+ 140|         t0 = time.perf_counter()
+ 141|         try:
+ 142|             # najprv syntéza, potom prehratie: `on_play` dostane presnú dĺžku,
+ 143|             # aby sa dalo pozastaviť počúvanie len na čas prehrávania
+ 144|             mp3 = tts_mod.synthesize(res.translation, voice)
+ 145|             samples, sr = tts_mod.decode(mp3)
+ 146|             duration = len(samples) / float(sr) if sr else 0.0
+ 147|             if on_play:
+ 148|                 on_play(duration)
+ 149|             if play_audio:
+ 150|                 tts_mod.play(samples, sr, out_device, gain=gain)
+ 151|         except TTSError as exc:
+ 152|             emit("error", str(exc))
+ 153|             res.warnings.append(str(exc))
+ 154|             return res
+ 155|         res.t_tts = time.perf_counter() - t0
+ 156|         res.t_play = duration
+ 157|         emit("done", f"Prehrané na výstup {out_device} ({res.t_play:.1f} s zvuku)")
+ 158|         return res

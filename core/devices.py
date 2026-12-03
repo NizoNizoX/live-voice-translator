@@ -114,7 +114,10 @@ def pick(devices: list[Device], name: str, hostapi: str = "") -> Device | None:
     if not devices:
         return None
     try:
-        kind = "input" if devices[0].is_input else "output"
+        # devices[0] môže byť duplexné zariadenie (má vstup aj výstup), takže
+        # jeho is_input nehovorí o smere zoznamu - rozhoduje väčšina
+        inputs = sum(1 for d in devices if d.is_input)
+        kind = "input" if inputs > len(devices) / 2 else "output"
         default_idx = sd.default.device[0 if kind == "input" else 1]
     except Exception:
         default_idx = -1

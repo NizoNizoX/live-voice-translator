@@ -26,6 +26,43 @@ try:
 except Exception:
     pass
 
+#: dávky na iteratívny audit (cieľ: vstup < 8k tokenov, aby sa odpoveď vmestila)
+BATCHES = {
+    "audio": ["core/listen.py", "core/loopback.py", "core/devices.py", "core/dsp.py"],
+    "pipeline": ["core/stt.py", "core/translate.py", "core/tts.py",
+                 "core/pipeline.py", "core/filters.py"],
+    "ui": ["windows_gui.py"],
+    "config": ["core/settings.py"],
+}
+
+BATCH_PROMPT = """Si senior Python/audio engineer. Robíš cielený audit JEDNEJ dávky
+Windows desktop aplikácie (PyQt6 + PortAudio + WASAPI loopback). Nižšie sú len
+súbory tejto dávky; riadky majú tvar "NNNN| kód", súbory oddeľuje
+"===== FILE: cesta =====".
+
+=== ČO APPKA ROBÍ (kontext) ===
+- Dva nezávislé kanály bežia STÁLE, každý = vstup -> STT -> preklad -> TTS -> výstup.
+- Kanál 1: mikrofón (SK) -> anglický hlas do virtuálneho kábla (Teams mikrofón).
+- Kanál 2: WASAPI loopback reproduktorov (EN) -> slovenský hlas do slúchadiel.
+- sounddevice/PortAudio (mikrofón, prehrávanie) + soundcard/Media Foundation (loopback).
+- Jediné tlačidlo prepína preklad / púhy presun zvuku (bypass).
+
+=== ZNÁMY ZÁMER (nie je chyba) ===
+- sd.play() sa nepoužíva; každé prehratie má vlastný OutputStream.
+- VAD podľa peak aj RMS; delenie po 0,35 s ticha.
+- Halucinácie Whisperu sa filtrujú podľa energie výpovede.
+- Zariadenia sa ukladajú ako (názov, hostAPI), nie index.
+
+=== PRAVIDLÁ ===
+- Nevypisuj nezmenený kód ani celé súbory. Žiadne štýlové pripomienky.
+- Len reálne chyby správania: zoradené Kritické / Stredné / Nízke.
+- Pre každý nález: súbor:riadok + funkcia, príčina (1-2 vety), minimálny diff (max 10 riadkov).
+- Ak dávka nemá chyby, napíš presne "Bez nálezov".
+- Max 500 slov.
+
+Súbory dávky:
+"""
+
 PROMPT = """Si senior Python/audio engineer. Robíš code review Windows desktop aplikácie
 (PyQt6 + PortAudio + WASAPI loopback). Nižšie je celý zdroják v jednom súbore:
 každý riadok má tvar "NNNN| kód", súbory sú oddelené "===== FILE: cesta =====".
@@ -120,12 +157,31 @@ def main() -> int:
                     help="rozpočet na uvažovanie v tokenoch (0 = vypnuté); ignorované s --level")
     ap.add_argument("--level", default=None, choices=["low", "medium", "high"],
                     help="úroveň uvažovania namiesto tokenového rozpočtu")
+    ap.add_argument("--batch", choices=sorted(BATCHES), default=None,
+                    help="audituj len túto dávku (odporúčané pre carbon)")
     ap.add_argument("--bundle", default=str(ROOT / "review_bundle.txt"))
     ap.add_argument("--out", default=str(ROOT / "review_gemini.md"))
     args = ap.parse_args()
 
-    bundle = Path(args.bundle).read_text(encoding="utf-8")
-    prompt = PROMPT + bundle
+    if args.batch:
+        files = BATCHES[args.batch]
+        parts = []
+        for rel in files:
+            lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
+            parts.append(f"===== FILE: {rel} ({len(lines)} lines) =====")
+            parts += [f"{i:>4}| {l}" for i, l in enumerate(lines, 1)]
+            parts.append("")
+        bundle = "\n".join(parts)
+        prompt = BATCH_PROMPT + bundle
+        print(f"dávka '{args.batch}': {', '.join(files)}")
+    else:
+        bundle = Path(args.bundle).read_text(encoding="utf-8")
+        prompt = PROMPT + bundle
+    est = len(prompt) // 4
+    cap_out = 32768 if "carbon" in args.model or "argon" in args.model else 65536
+    if "carbon" in args.model and est > 12000:
+        print(f"POZOR: vstup ~{est//1000}k tokenov; carbon pri takom vstupe míňa celý "
+              f"strop {cap_out} na uvažovanie — použi --batch (audio/pipeline/ui/config)")
     print(f"model: {args.model} | uvažovanie: "
           f"{('level ' + args.level) if args.level else ('budget ' + str(args.thinking))}"
           f" | prompt ~{len(prompt)//4} tok")
@@ -139,10 +195,20 @@ def main() -> int:
           f"in={usage.get('promptTokenCount')} out={usage.get('candidatesTokenCount')} "
           f"think={usage.get('thoughtsTokenCount')}")
 
+    if not text and meta.get("finish") == "MAX_TOKENS":
+        # Thinking tokeny sa rátajú do výstupu. Keď model minie strop na
+        # uvažovanie, zvyšovať max-tokens nemá zmysel (strop modelu je nižšie) -
+        # treba naopak uvažovanie ZMENŠIŤ, aby ostalo miesto na odpoveď.
+        prev = meta.get("usage", {}).get("thoughtsTokenCount") or 0
+        smaller = max(1000, int(prev / 2)) if prev else 4000
+        print(f"strop výstupu minulý na uvažovanie (think={prev}) — "
+              f"skúšam znova s thinkingBudget={smaller}")
+        text, meta = call(args.model, prompt, args.max_tokens, smaller, None)
+        print(f"finish={meta['finish']} think={meta.get('usage', {}).get('thoughtsTokenCount')}")
+
     if not text:
-        print("PRÁZDNA ODPOVEĎ — zvyšujem max-tokens a skúšam raz")
-        text, meta = call(args.model, prompt, args.max_tokens * 2, args.thinking, args.level)
-        print(f"finish={meta['finish']}")
+        print("PRÁZDNA ODPOVEĎ aj po zmenšení rozpočtu — zmenši bundle "
+              "(bundle_core.txt / bundle_gui.txt) alebo použi --thinking 4000")
 
     Path(args.out).write_text(text, encoding="utf-8")
     print(f"uložené: {args.out} ({len(text)} znakov)")
