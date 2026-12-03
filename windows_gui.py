@@ -670,6 +670,22 @@ class MainWindow(QMainWindow):
             label.setStyleSheet("color:#8b94a7; font-weight:bold;")
 
     def log(self, text: str, color: str = "#e6e8ee") -> None:
+        # tie isté hlášky (napr. zahodené ticho) sa nesmú opakovať 50x za sebou;
+        # zhrnú sa do jednej položky s počtom
+        if getattr(self, "_last_log", None) == text:
+            self._log_repeat = getattr(self, "_log_repeat", 1) + 1
+            try:
+                self.log_box.undo()
+            except Exception:
+                pass
+            stamp = time.strftime("%H:%M:%S")
+            safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            self.log_box.append(f'<span style="color:#5d6474">{stamp}</span> '
+                                f'<span style="color:{color}">{safe} '
+                                f'<b>×{self._log_repeat}</b></span>')
+            return
+        self._last_log = text
+        self._log_repeat = 1
         stamp = time.strftime("%H:%M:%S")
         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         self.log_box.append(f'<span style="color:#5d6474">{stamp}</span> '
