@@ -86,12 +86,15 @@ def api_key() -> str:
     raise SystemExit("GOOGLE_API_KEY sa nenašiel")
 
 
-def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None) -> tuple[str, dict]:
+def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
+         level: str | None = None) -> tuple[str, dict]:
     key = api_key()
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{model}:generateContent?key={key}")
     generation = {"temperature": 0.1, "maxOutputTokens": max_tokens}
-    if thinking is not None:
+    if level:
+        generation["thinkingConfig"] = {"thinkingLevel": level}   # low | medium | high
+    elif thinking is not None:
         generation["thinkingConfig"] = {"thinkingBudget": thinking}
     body = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -113,18 +116,22 @@ def main() -> int:
     ap.add_argument("--model", default="gemini-4-hydrogen")
     ap.add_argument("--max-tokens", type=int, default=12000,
                     help="vrátane thinking tokenov")
-    ap.add_argument("--thinking", type=int, default=4000,
-                    help="rozpočet na uvažovanie (0 = vypnuté)")
+    ap.add_argument("--thinking", type=int, default=None,
+                    help="rozpočet na uvažovanie v tokenoch (0 = vypnuté); ignorované s --level")
+    ap.add_argument("--level", default=None, choices=["low", "medium", "high"],
+                    help="úroveň uvažovania namiesto tokenového rozpočtu")
     ap.add_argument("--bundle", default=str(ROOT / "review_bundle.txt"))
     ap.add_argument("--out", default=str(ROOT / "review_gemini.md"))
     args = ap.parse_args()
 
     bundle = Path(args.bundle).read_text(encoding="utf-8")
     prompt = PROMPT + bundle
-    print(f"model: {args.model} | prompt znakov: {len(prompt)} (~{len(prompt)//4} tok)")
+    print(f"model: {args.model} | uvažovanie: "
+          f"{('level ' + args.level) if args.level else ('budget ' + str(args.thinking))}"
+          f" | prompt ~{len(prompt)//4} tok")
 
     started = time.time()
-    text, meta = call(args.model, prompt, args.max_tokens, args.thinking)
+    text, meta = call(args.model, prompt, args.max_tokens, args.thinking, args.level)
     elapsed = time.time() - started
     usage = meta["usage"]
 
@@ -134,7 +141,7 @@ def main() -> int:
 
     if not text:
         print("PRÁZDNA ODPOVEĎ — zvyšujem max-tokens a skúšam raz")
-        text, meta = call(args.model, prompt, args.max_tokens * 2, args.thinking)
+        text, meta = call(args.model, prompt, args.max_tokens * 2, args.thinking, args.level)
         print(f"finish={meta['finish']}")
 
     Path(args.out).write_text(text, encoding="utf-8")
