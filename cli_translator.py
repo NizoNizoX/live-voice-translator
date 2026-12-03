@@ -1,22 +1,35 @@
-import os
 import sys
+import os
+import subprocess
+
+# 1. Clean up sys.path to exclude any Hermes Program Files paths
+sys.path = [p for p in sys.path if "WindowsApps" not in p and "HermesAgent" not in p]
+
+import json
 import time
 import queue
 import threading
 import sounddevice as sd
-import numpy as np
 import keyboard
 import requests
 import tempfile
 import asyncio
 import edge_tts
 
-# Configuration & State
+# 2. Auto-load .env file from project root
+env_path = os.path.join(os.path.dirname(__file__), ".env")
+if os.path.exists(env_path):
+    with open(env_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if "=" in line and not line.startswith("#"):
+                k, v = line.strip().split("=", 1)
+                os.environ[k.strip()] = v.strip()
+
 SAMPLE_RATE = 16000
 channels = 1
 audio_queue = queue.Queue()
 is_recording = False
-recording_data = []
+recording_chunks = []
 
 def list_devices():
     print("\n--- DOSTUPNÉ AUDIO ZARIADENIA ---")
@@ -30,10 +43,9 @@ def list_devices():
 
 def audio_callback(indata, frames, time_info, status):
     if status:
-        print(f"[AUDIO STATUS] {status}", flush=True)
+        pass
     if is_recording:
-        audio_data = indata.copy()
-        audio_queue.put(audio_data)
+        audio_queue.put(bytes(indata))
 
 def translate_text(text: str) -> str:
     api_key = os.getenv("DEEPSEEK_API_KEY")
@@ -62,86 +74,198 @@ def translate_text(text: str) -> str:
     except Exception as e:
         return f"[VYNIMKA API: {e}]"
 
-async def speak_text(text: str):
-    communicate = edge_tts.Communicate(text, "en-US-AriaNeural")
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as tf:
-        temp_name = tf.name
+def transcribe_audio(audio_bytes: bytes) -> str:
+    api_key = os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return "[CHYBA: Chýba GROQ_API_KEY v prostredí]"
+    
+    url = "https://api.groq.com/openai/v1/audio/transcriptions"
+    headers = {
+        "Authorization": f"Bearer {api_key}"
+    }
+    
+    temp_wav = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
+    temp_wav.close()
+    
     try:
-        await communicate.save(temp_name)
-        # Note: Playing audio back can be done via sounddevice or system player
-        print(f"[TTS] Vygenerované audio do {temp_name}")
+        import wave
+        import struct
+        with wave.open(temp_wav.name, 'wb') as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            
+            num_samples = len(audio_bytes) // 4
+            int16_data = bytearray()
+            for i in range(num_samples):
+                val = struct.unpack_from('f', audio_bytes, i * 4)[0]
+                val = max(-1.0, min(1.0, val))
+                int_val = int(val * 32767)
+                int16_data.extend(struct.pack('h', int_val))
+                
+            wf.writeframes(int16_data)
+            
+        with open(temp_wav.name, 'rb') as f:
+            files = {"file": ("audio.wav", f, "audio/wav")}
+            data = {
+                "model": "whisper-large-v3-turbo",
+                "language": "sk",
+                "response_format": "text"
+            }
+            res = requests.post(url, headers=headers, files=files, data=data, timeout=10)
+            if res.status_code == 200:
+                return res.text.strip()
+            else:
+                return f"[CHYBA GROQ STT: {res.status_code} - {res.text}]"
     except Exception as e:
-        print(f"[TTS CHYBA] {e}")
+        return f"[VYNIMKA STT: {e}]"
+    finally:
+        if os.path.exists(temp_wav.name):
+            try:
+                os.remove(temp_wav.name)
+            except:
+                pass
 
-def process_recorded_audio(data_list, mic_idx, out_idx):
-    if not data_list:
-        print("[INFO] Žiadne audio dáta na spracovanie.")
+async def generate_tts(text: str, output_path: str, voice: str = "en-US-GuyNeural"):
+    communicate = edge_tts.Communicate(text, voice)
+    await communicate.save(output_path)
+
+def play_audio_file(file_path: str, out_idx: int):
+    print(f"[INFO] Prehrávam audio cez výstupné zariadenie ID {out_idx}...")
+    try:
+        ps_command = "Add-Type -AssemblyName presentationCore; $mediaPlayer = New-Object system.windows.media.mediaplayer; $mediaPlayer.open('" + file_path + "'); $mediaPlayer.Play(); Start-Sleep -Seconds 4"
+        subprocess.run(["powershell", "-Command", ps_command], capture_output=True)
+        print("[INFO] Prehrávanie dokončené.")
+    except Exception as e:
+        print(f"[CHYBA PREHRÁVANIA] {e}]")
+
+def process_recorded_audio(chunks_list, mic_idx, out_idx, selected_voice):
+    if not chunks_list:
+        print("[INFO] Žiadne audio dáta.")
         return
     
-    audio_np = np.concatenate(data_list, axis=0)
-    duration = len(audio_np) / SAMPLE_RATE
-    print(f"\n[INFO] Nahratých {duration:.2f} sekúnd audia.")
+    audio_bytes = b"".join(chunks_list)
+    total_bytes = len(audio_bytes)
+    duration = total_bytes / (SAMPLE_RATE * 4)
+    print(f"\n[INFO] Zaznamenané {duration:.2f} sekúnd zvuku. Transkribujem cez Groq Whisper...")
 
-    # SIMULATION / MOCK STT FOR NOW (Since local whisper requires heavy torch/ C++ setup, 
-    # but we can allow text input testing or integrate actual STT).
-    # Let's prompt user or simulate transcription if audio is present.
-    # For a real test, let's allow typing or plug in Groq/Whisper if available.
+    sk_text = transcribe_audio(audio_bytes)
+    print(f"[SK]: {sk_text}")
     
-    # For now, let's do a test translation of a sample Slovak sentence to prove the API works,
-    # and explain how to hook up STT.
-    sample_sk = "Dobrý deň, chcel by som sa opýtať na termín dodania."
-    print(f"[SK (Simulovaný prepis z mic)]: {sample_sk}")
+    if not sk_text or "CHYBA" in sk_text or len(sk_text) < 2:
+        print("[INFO] Žiadny zmysluplný text nebol rozpoznaný.")
+        return
+
+    print("[INFO] Prekladám cez DeepSeek API...")
+    translation = translate_text(sk_text)
+    print(f"[EN]: {translation}")
     
-    print("[INFO] Prekladám cez DeepSeek...")
-    translation = translate_text(sample_sk)
-    print(f"[EN (Preklad)]: {translation}")
+    print("[INFO] Generujem hlas (Edge TTS)...")
+    temp_mp3 = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    temp_mp3.close()
     
-    print("[INFO] Generujem hlas cez Edge TTS...")
-    asyncio.run(speak_text(translation))
-    print("[INFO] Hotovo. Pripravené na ďalší vstup.\n")
+    try:
+        asyncio.run(generate_tts(translation, temp_mp3.name, selected_voice))
+        play_audio_file(temp_mp3.name, out_idx)
+    finally:
+        if os.path.exists(temp_mp3.name):
+            try:
+                os.remove(temp_mp3.name)
+            except:
+                pass
+    print("[INFO] Pripravené na ďalší vstup.\n")
 
 def main():
-    print("=== LIVE VOICE TRANSLATOR (CLI PTT MODE) ===")
+    print("=== LIVE VOICE TRANSLATOR (CLI PTT + GROQ STT + DEEPSEEK + TTS) ===")
+    list_files = True
     list_devices()
 
+    SETTINGS_FILE = "device_settings.json"
+    saved_mic, saved_out = 7, 4
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                saved_mic = data.get("mic_idx", 7)
+                saved_out = data.get("out_idx", 4)
+                saved_voice = data.get("voice", "en-US-GuyNeural")
+                saved_out = data.get("out_idx", 4)
+        except:
+            pass
+
+    voices = {
+        "1": ("en-US-GuyNeural", "Mužský (Guy - prirodzený)"),
+        "2": ("en-US-ChristopherNeural", "Mužský (Christopher - hlboký/profesionálny)"),
+        "3": ("en-US-AriaNeural", "Ženský (Aria - prirodzený)"),
+        "4": ("en-US-JennyNeural", "Ženský (Jenny - teplý)")
+    }
+    
+    # Find default choice number based on saved voice
+    default_choice_key = "1"
+    saved_voice = "en-US-GuyNeural"
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                saved_voice = data.get("voice", "en-US-GuyNeural")
+                for k, v in voices.items():
+                    if v[0] == saved_voice:
+                        default_choice_key = k
+        except:
+            pass
+
+    print("
+Dostupné hlasy pre anglický výstup:")
+    for k, v in voices.items():
+        print(f"[{k}] {v[1]}")
+    
+    voice_input = input(f"Vyber hlas (1-4) [{default_choice_key} - {saved_voice}]: ").strip()
+    if voice_input in voices:
+        selected_voice = voices[voice_input][0]
+    else:
+        selected_voice = saved_voice
+
     try:
-        mic_idx = int(input("Zadaj číslo mikrofónu (vstup): "))
-        out_idx = int(input("Zadaj číslo reproduktora/slúchadiel (výstup): "))
+        mic_input = input(f"Zadaj číslo mikrofónu (vstup) [{saved_mic}]: ").strip()
+        mic_idx = int(mic_input) if mic_input else saved_mic
+
+        out_input = input(f"Zadaj číslo reproduktora/slúchadiel (výstup) [{saved_out}]: ").strip()
+        out_idx = int(out_input) if out_input else saved_out
+        
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"mic_idx": mic_idx, "out_idx": out_idx, "voice": selected_voice}, f)
     except ValueError:
         print("Neplatný vstup, končím.")
         return
 
     print(f"\n[INFO] Nastavené: Mic ID {mic_idx}, Out ID {out_idx}")
     print("[INFO] Aplikácia beží. DRŽ [SPACEBAR] pre nahrávanie, PUSTI pre preklad.")
-    print("[INFO] Pre ukončenie stlač [ESC] alebo [Ctrl+C].\n")
+    print("[INFO] Pre ukončenie stlač [ESC].\n")
 
-    global is_recording, recording_data
+    global is_recording, recording_chunks
 
     def on_press(e):
-        global is_recording, recording_data
+        global is_recording, recording_chunks
         if not is_recording:
             is_recording = True
-            recording_data = []
+            recording_chunks = []
             print("\r[🔴 NAHRÁVAM... Hovorte po slovensky]", end="", flush=True)
 
     def on_release(e):
-        global is_recording, recording_data
+        global is_recording, recording_chunks
         if is_recording:
             is_recording = False
             print("\r[⏳ SPRACOVÁVAM...]                      ")
-            # Process in background thread to not block keyboard hook
-            threading.Thread(target=process_recorded_audio, args=(list(recording_data), mic_idx, out_idx)).start()
+            threading.Thread(target=process_recorded_audio, args=(list(recording_chunks), mic_idx, out_idx, selected_voice)).start()
 
     keyboard.on_press_key('space', on_press, suppress=False)
     keyboard.on_release_key('space', on_release)
 
-    # Start audio stream in background
     try:
-        with sd.InputStream(device=mic_idx, channels=channels, samplerate=SAMPLE_RATE, callback=audio_callback):
+        with sd.InputStream(device=mic_idx, channels=channels, samplerate=SAMPLE_RATE, dtype='float32', callback=audio_callback):
             while True:
-                if is_recording and not audio_queue.empty():
-                    while not audio_queue.empty():
-                        recording_data.append(audio_queue.get_nowait())
+                while not audio_queue.empty():
+                    recording_chunks.append(audio_queue.get_nowait())
                 time.sleep(0.01)
                 if keyboard.is_pressed('esc'):
                     break
