@@ -66,6 +66,7 @@ class Listener:
         # stav členenia (aby prežil aj výmenu zdroja)
         self._buffer: list[np.ndarray] = []
         self._speech_len = 0.0
+        self._loud_len = 0.0        # koľko z výpovede bola naozaj energia
         self._silence = 0.0
         self._speaking = False
         self._noise = floor_floor
@@ -172,11 +173,14 @@ class Listener:
             if loud:
                 self._speaking = True
                 self._speech_len = dur
+                self._loud_len = dur
                 self._silence = 0.0
                 self.state = "speech"
         else:
             self._buffer.append(mono)
             self._speech_len += dur
+            if loud:
+                self._loud_len += dur
             self._silence = 0.0 if loud else self._silence + dur
             self.state = "speech"
             cut_by_length = self._speech_len >= self.max_len
@@ -197,7 +201,10 @@ class Listener:
                 self._speech_len = len(rest) / float(self.samplerate)
                 self._silence = 0.0
                 self.state = "speech" if rest.size else "idle"
-                if utterance.duration >= self.min_speech:
+                # min_speech sa meria na SKUTOČNEJ energii: jeden klik (0,05 s)
+                # so štyrmi desatinami ticha za ním nesmie prejsť ako výpoveď
+                if self._loud_len >= self.min_speech:
                     on_utterance(utterance)
+                self._loud_len = self._speech_len
         if on_level:
             on_level(peak, self.state)

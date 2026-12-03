@@ -39,8 +39,16 @@ from core.stt import RateLimited, STTEngine                   # noqa: E402
 from core.translate import DeepSeekTranslator                 # noqa: E402
 from core.verify import check as verify_check                  # noqa: E402
 
-VOICE_SK = "sk-SK-LukasNeural"
-VOICE_EN = "en-US-AriaNeural"
+#: reálne neurónové hlasy Edge TTS - rôzne pohlavie, prízvuk, farba.
+#: Rotácia je súčasť testu: STT musí zvládnuť aj hlas, ktorý nepočul prvýkrát.
+VOICE_POOL = {
+    "sk": ["sk-SK-LukasNeural", "sk-SK-ViktoriaNeural"],
+    "en": ["en-US-AriaNeural", "en-US-GuyNeural", "en-GB-RyanNeural",
+           "en-GB-SoniaNeural", "en-AU-NatashaNeural", "en-IN-NeerjaNeural",
+           "en-CA-LiamNeural", "en-IE-ConnorNeural"],
+}
+VOICE_SK = VOICE_POOL["sk"][0]
+VOICE_EN = VOICE_POOL["en"][0]
 LANG_VOICE = {"sk": VOICE_SK, "en": VOICE_EN}
 LANG_MT = {"sk": "en", "en": "sk"}
 
@@ -65,6 +73,22 @@ DIALOGUES = {
         ("en", "I understand. We can send thirty units on Friday and the rest on Monday."),
         ("sk", "Dobre, súhlasím. Pošli to prosím na môj e-mail."),
         ("en", "No problem. I will confirm it today before five o'clock."),
+    ],
+    # slávne filmové repliky: idiomatické, štylizované, so slovnou hračkou.
+    # Preklad tu nesmie byť doslovný a pritom nesmie stratiť význam.
+    "film": [
+        ("en", "I'm going to make him an offer he can't refuse."),
+        ("sk", "To neznie dobre. Čo ak to odmietne?"),
+        ("en", "There is no spoon."),
+        ("sk", "Nerozumiem, aká lyžička?"),
+        ("en", "Do, or do not. There is no try."),
+        ("sk", "Dobre, skúsim to. Ale neviem, či to stihnem do piatka."),
+        ("en", "Houston, we have a problem."),
+        ("sk", "To je mierne povedané. Máme 2000 litrov paliva a dve minúty."),
+        ("en", "Life is like a box of chocolates. You never know what you're going to get."),
+        ("sk", "To je pekné. Ale my potrebujeme plán, nie filozofiu."),
+        ("en", "I'll be back."),
+        ("sk", "Dobre. Zavolaj mi, keď budeš mať potvrdenie."),
     ],
 }
 
@@ -150,11 +174,16 @@ def similarity(a: str, b: str) -> float:
 
 def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
                   res: dict, ctx: DialogueContext | None = None,
-                  noise_db: float = 0.0, rate: str = "+0%") -> str:
+                  noise_db: float = 0.0, rate: str = "+0%",
+                  voices: dict | None = None) -> str:
     """Replika prejde k protistrane a späť; vráti text, ktorý dostane hovorca."""
     tgt = LANG_MT[src]
+    src_voice = (voices or LANG_VOICE).get(src, LANG_VOICE[src])
+    tgt_voice = (voices or LANG_VOICE).get(tgt, LANG_VOICE[tgt])
+    res["voice_in"] = src_voice
+    res["voice_out"] = tgt_voice
     t0 = time.perf_counter()
-    mp3 = TTS.synthesize(text, LANG_VOICE[src], rate=rate)   # „čo prišlo do Mic1"
+    mp3 = TTS.synthesize(text, src_voice, rate=rate)         # „čo prišlo do Mic1"
     audio, sr = TTS.decode(mp3)
     audio = add_noise(audio, noise_db)                        # šum miestnosti
     res["t_tts_in"] = round(time.perf_counter() - t0, 2)
@@ -168,7 +197,7 @@ def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
     history = ctx.history() if ctx is not None else ""
     res["mt1"] = mt.translate(heard, src, tgt, history=history)
 
-    mp3b = TTS.synthesize(res["mt1"], LANG_VOICE[tgt], rate=rate)  # čo sa prehrá strane 2
+    mp3b = TTS.synthesize(res["mt1"], tgt_voice, rate=rate)  # čo sa prehrá strane 2
     audio2, sr2 = TTS.decode(mp3b)
     audio2 = add_noise(audio2, noise_db)
 
@@ -178,7 +207,7 @@ def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
     res["mt2"] = mt.translate(heard2, tgt, src,
                               history=ctx.history() if ctx is not None else "")
 
-    mp3c = TTS.synthesize(res["mt2"], LANG_VOICE[src], rate=rate)  # prehratie hovorcovi
+    mp3c = TTS.synthesize(res["mt2"], src_voice, rate=rate)  # prehratie hovorcovi
     audio3, sr3 = TTS.decode(mp3c)
     audio3 = add_noise(audio3, noise_db)
 
@@ -187,7 +216,7 @@ def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
 
 
 def run_dialogue(name: str, turns, runs: int, noise_db: float = 0.0,
-                 rate: str = "+0%") -> list[dict]:
+                 rate: str = "+0%", rotate_voices: bool = True) -> list[dict]:
     # limit berieme z konfigurácie: platený Developer tier má 400/min, takže
     # test nemá dôvod čakať; čakanie ostáva len ako záchranná brzda pri 429
     from core.settings import load_config
@@ -200,8 +229,11 @@ def run_dialogue(name: str, turns, runs: int, noise_db: float = 0.0,
         print(f"\n### {name} — beh {run}/{runs}")
         for i, (lang, text) in enumerate(turns, 1):
             res: dict = {}
+            voices = None
+            if rotate_voices:
+                voices = {lg: pool[i % len(pool)] for lg, pool in VOICE_POOL.items()}
             final = one_direction(stt, mt, text, lang, res, ctx=ctx,
-                                  noise_db=noise_db, rate=rate)
+                                  noise_db=noise_db, rate=rate, voices=voices)
             sim = similarity(text, final)
             v, reason = judge(text, final)
             # round-trip sa vracia do TOHO ISTÉHO jazyka, preto sa dni a mesiace
@@ -217,7 +249,8 @@ def run_dialogue(name: str, turns, runs: int, noise_db: float = 0.0,
             mark = {"OK": "ok ", "POSUN": "posun", "ROZBITÉ": "ROZBITÉ"}.get(v, v)
             print(f" {i}. [{lang.upper()}] {text}")
             print(f"    -> {final}")
-            print(f"    {mark} | zhoda {sim:.0%} | straty: {losses or '—'} | {reason}")
+            voices = f" [{res.get('voice_in', '')}->{res.get('voice_out', '')}]" if rotate_voices else ""
+            print(f"    {mark} | zhoda {sim:.0%} | straty: {losses or '—'}{voices} | {reason}")
     return out
 
 
@@ -225,6 +258,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dialogue", default="both", choices=["both", *DIALOGUES])
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--no-rotate", action="store_true",
+                    help="nepoužívaj rotáciu hlasov (jeden hlas na jazyk)")
     ap.add_argument("--noise", type=float, default=0.0,
                     help="SNR v dB: šum v 'mikrofóne' (napr. 12 = bežná miestnosť)")
     ap.add_argument("--rate", default="+0%",
@@ -237,7 +272,8 @@ def main() -> int:
     rows: list[dict] = []
     for name in names:
         rows += run_dialogue(name, DIALOGUES[name], args.runs,
-                             noise_db=args.noise, rate=args.rate)
+                             noise_db=args.noise, rate=args.rate,
+                             rotate_voices=not args.no_rotate)
     spent = time.perf_counter() - t0
 
     total = len(rows)

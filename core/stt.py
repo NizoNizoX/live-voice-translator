@@ -136,7 +136,7 @@ class GroqSTT:
                 raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
 
             if res.status_code == 200:
-                return self._parse(res)
+                return self._parse(res, audio_seconds=len(audio) / float(samplerate or 1))
             if res.status_code == 429:
                 if attempt == 2:
                     raise RateLimited("Groq 429: limit vyčerpaný.")
@@ -151,8 +151,15 @@ class GroqSTT:
         raise RateLimited("Groq 429: limit vyčerpaný.")
 
     @staticmethod
-    def _parse(response) -> str:
-        """Poskladá text zo segmentov; tie s vysokým no_speech_prob zahodí."""
+    def _parse(response, audio_seconds: float = 0.0) -> str:
+        """Poskladá text zo segmentov; zahodí tie, čo Whisper vymyslel.
+
+        Kontroly sú rovnaké v duchu ako pri komerčných ASR (Google, Deepgram):
+        segment musí mať nízku pravdepodobnosť „tu nie je reč", slušnú
+        vierohodnosť a jeho trvanie musí sedieť s dĺžkou zvuku. Whisper na
+        tichu vyrobí „Ďakujem za pozornosť." s trvaním 2 s z 0,6 s zvuku -
+        to je nefyzikálne a zahodí sa celé.
+        """
         try:
             payload = response.json()
         except ValueError:
@@ -161,6 +168,7 @@ class GroqSTT:
         if not segments:
             return (payload.get("text") or "").strip()
         keep: list[str] = []
+        claimed = 0.0
         for seg in segments:
             text = (seg.get("text") or "").strip()
             if not text:
@@ -169,7 +177,20 @@ class GroqSTT:
                 continue
             if float(seg.get("avg_logprob") or 0.0) < -1.0:
                 continue
+            # slučka ("thank you thank you thank you") má vysoký kompresný pomer
+            if float(seg.get("compression_ratio") or 0.0) > 2.4:
+                continue
+            try:
+                claimed += max(0.0, float(seg.get("end", 0.0)) - float(seg.get("start", 0.0)))
+            except (TypeError, ValueError):
+                claimed += 0.0
             keep.append(text)
+
+        if not keep:
+            return ""
+        # text nesmie trvať dlhšie než zvuk, z ktorého vznikol
+        if audio_seconds > 0 and claimed > audio_seconds * 1.35 + 0.4:
+            return ""
         return " ".join(keep).strip()
 
 
