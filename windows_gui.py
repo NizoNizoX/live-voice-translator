@@ -31,7 +31,7 @@ from core import tts as tts_mod                          # noqa: E402
 from core.listen import Listener, Utterance              # noqa: E402
 from core.pipeline import Result, VoicePipeline          # noqa: E402
 from core.settings import (                              # noqa: E402
-    LANGS, VOICES, load_config, load_env, save_config, voice_lang,
+    LANGS, LISTEN_PRESETS, VOICES, load_config, load_env, save_config, voice_lang,
 )
 
 try:  # globálna skratka je voliteľná - bez knižnice appka funguje v okne
@@ -308,6 +308,12 @@ class MainWindow(QMainWindow):
             for voice_id, label in VOICES[code]:
                 self.listen_voice_combo.addItem(f"{label}  ·  {voice_lang(voice_id)}", voice_id)
         f2.addWidget(self.listen_voice_combo, 1, 1)
+        f2.addWidget(QLabel("Dĺžka viet:"), 2, 0)
+        self.listen_preset_combo = QComboBox()
+        self.listen_preset_combo.addItem("Rýchlo – kratšie vety, skorší preklad", "fast")
+        self.listen_preset_combo.addItem("Vyvážene", "balanced")
+        self.listen_preset_combo.addItem("Kľudne – dlhšie vety, plynulejšie", "calm")
+        f2.addWidget(self.listen_preset_combo, 2, 1)
         l2.addWidget(box_tr)
 
         box_run = QGroupBox("Priebežné počúvanie")
@@ -385,6 +391,7 @@ class MainWindow(QMainWindow):
         self.listen_out_combo.currentIndexChanged.connect(self._save_prefs)
         self.listen_lang_combo.currentIndexChanged.connect(self._save_prefs)
         self.listen_voice_combo.currentIndexChanged.connect(self._save_prefs)
+        self.listen_preset_combo.currentIndexChanged.connect(self._listen_preset_changed)
 
     # ------------------------------------------------------- nastavenia
     def refresh_devices(self, keep: bool = True) -> None:
@@ -476,6 +483,9 @@ class MainWindow(QMainWindow):
         idx = self.listen_voice_combo.findData(self.cfg.get("listen_voice", "sk-SK-LukasNeural"))
         if idx >= 0:
             self.listen_voice_combo.setCurrentIndex(idx)
+        idx = self.listen_preset_combo.findData(self.cfg.get("listen_preset", "fast"))
+        if idx >= 0:
+            self.listen_preset_combo.setCurrentIndex(idx)
 
     def _save_prefs(self) -> None:
         in_data = self.in_combo.currentData() or ("", "")
@@ -493,6 +503,7 @@ class MainWindow(QMainWindow):
             "listen_input_name": lin_data[0], "listen_input_hostapi": lin_data[1],
             "listen_lang": self.listen_lang_combo.currentData() or "en",
             "listen_voice": self.listen_voice_combo.currentData() or "sk-SK-LukasNeural",
+            "listen_preset": self.listen_preset_combo.currentData() or "fast",
         })
         save_config(self.cfg)
 
@@ -530,7 +541,9 @@ class MainWindow(QMainWindow):
         self.listen_queue = queue.Queue(maxsize=6)
 
         try:
-            self.listener = Listener(dev.index)
+            preset = LISTEN_PRESETS.get(self.listen_preset_combo.currentData() or "fast",
+                                        LISTEN_PRESETS["fast"])
+            self.listener = Listener(dev.index, **preset)
         except Exception as exc:
             self.listener = None
             self.log(f"Vstup sa nedá otvoriť: {exc}", "#f4776b")
@@ -625,6 +638,17 @@ class MainWindow(QMainWindow):
         if res.translation:
             self.sig_status.emit(
                 f"✔ {res.text[:40]}… → {res.t_mt:.2f}s · TTS {res.t_tts:.2f}s", "#7dd3a0")
+
+    def _listen_preset_changed(self) -> None:
+        """Zmena dĺžky viet za behu - Listener číta parametre v každom cykle."""
+        preset = self.listen_preset_combo.currentData() or "fast"
+        params = LISTEN_PRESETS.get(preset, LISTEN_PRESETS["fast"])
+        if self.listener is not None:
+            self.listener.apply_params(**params)
+            self.log(f"Dĺžka viet: {self.listen_preset_combo.currentText()} "
+                     f"(ticho {params['silence_end']:.2f} s, max {params['max_len']:.0f} s)",
+                     "#8ab4f8")
+        self._save_prefs()
 
     def _toggle_hotkey(self, on: bool) -> None:
         self._hotkey_on = bool(on and _keyboard is not None)

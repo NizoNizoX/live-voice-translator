@@ -53,12 +53,22 @@ DEFAULT_CONFIG = {
     "bypass": False,
     "global_hotkey": False,
     "sample_rate": 16000,
-    # režim počúvania protistrany (hovor -> ty)
+    #: režim počúvania protistrany (hovor -> ty)
     "mode": "ptt",                  # "ptt" alebo "listen"
     "listen_input_name": "",
     "listen_input_hostapi": "",
     "listen_lang": "en",
     "listen_voice": "sk-SK-LukasNeural",
+    "listen_preset": "fast",         # fast | balanced | calm
+}
+
+#: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
+#: volaní API a občas odseknutá veta; dlhšie kusy = plynulejší preklad, ale
+#: človek čaká, kým druhý domluví.
+LISTEN_PRESETS = {
+    "fast": {"min_speech": 0.15, "silence_end": 0.30, "max_len": 5.0, "rel": 2.2},
+    "balanced": {"min_speech": 0.25, "silence_end": 0.45, "max_len": 8.0, "rel": 2.6},
+    "calm": {"min_speech": 0.35, "silence_end": 0.60, "max_len": 12.0, "rel": 3.0},
 }
 
 

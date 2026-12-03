@@ -60,6 +60,12 @@ class Listener:
         """Počas prehrávania vlastného prekladu nepočúvaj (inak sa nahrá sám)."""
         self._mute_until = max(self._mute_until, time.monotonic() + float(seconds))
 
+    def apply_params(self, **kwargs) -> None:
+        """Zmena citlivosti za behu (parametre sa čítajú v každom cykle)."""
+        for key, value in kwargs.items():
+            if hasattr(self, key) and value is not None:
+                setattr(self, key, value)
+
     # --- hlavný cyklus
     def run(self, on_utterance: Callable[[Utterance], None],
             on_level: Callable[[float, str], None] | None = None) -> None:
