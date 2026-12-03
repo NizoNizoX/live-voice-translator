@@ -1,0 +1,148 @@
+"""Code review appky cez Gemini 4 Hydrogen (Google AI Studio).
+
+Pošle celý review_bundle.txt (súbory s číslami riadkov) a uloží odpoveď
+do review_gemini.md. Prompt je zámerne krátky a s vymenovaným zámerom, aby
+model nehlásil úmyselné rozhodnutia ako chyby.
+
+    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py
+    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py --model gemini-3.1-pro-preview
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+PROMPT = """Si senior Python/audio engineer. Robíš code review Windows desktop aplikácie
+(PyQt6 + PortAudio + WASAPI loopback). Nižšie je celý zdroják v jednom súbore:
+každý riadok má tvar "NNNN| kód", súbory sú oddelené "===== FILE: cesta =====".
+
+=== ČO APPKA ROBÍ (kontext, neopakuj ho) ===
+- Dva nezávislé kanály bežia STÁLE, každý = vstup -> STT -> preklad -> TTS -> výstup.
+- Kanál 1: mikrofón (SK) -> anglický hlas do virtuálneho kábla VB-CABLE (Teams mikrofón).
+- Kanál 2: WASAPI loopback reproduktorov (EN) -> slovenský hlas do slúchadiel.
+- Zvuk: sounddevice/PortAudio (mikrofón, prehrávanie) + soundcard/Media Foundation (loopback).
+- Jediné tlačidlo prepína "prekladám" / "len presúvam" (bypass: vstup -> výstup bez STT/TTS).
+- Žiadne PTT, žiadne Start/Stop: kanál sa (re)štartuje pri zmene comba.
+
+=== ZNÁMY ZÁMER — NIE JE TO CHYBA ===
+- sd.play() sa zámerne nepoužíva (globálny stav); každé prehratie má vlastný OutputStream.
+- VAD rozhoduje podľa peak aj RMS s adaptívnym šumovým dnom; delí reč po 0,35 s ticha.
+- Halucinácie Whisperu sa filtrujú podľa energie konkrétnej výpovede.
+- Groq účtuje min. 10 s na požiadavku; token bucket je nastaviteľný.
+- Zariadenia sa ukladajú ako (názov, hostAPI), nie index.
+- Loopback namiesto druhého kábla je zámer (druhý kábel je platený).
+
+=== ÚLOHA: nájdi IBA chyby správania, ktoré sa prejavia za behu ===
+1. Vlákna a zámky: preteky, zdieľané dáta bez zámku, ukončenie vlákien, deadlock pri stop().
+2. PortAudio lifecycle: otváranie/zatváranie streamov, koexistencia, obsadené zariadenie,
+   odpojenie Bluetooth headsetu počas behu.
+3. soundcard loopback: buffer, podtečenie, blokovanie read(), __exit__, zatvorenie zariadenia.
+4. Chybové stavy: výnimka vo vlákne, 429/timeout/None odpovede, prázdne audio, chýbajúci kľúč.
+5. Resampling a rate: StreamingResampler (fáza, dĺžky), resample_fft, stereo->mono.
+6. Qt: signály z cudzích vlákien, blockSignals, reštart kanála pri zmene comba, closeEvent.
+7. Konfigurácia: save_config z viacerých miest, nekonzistentné kľúče, prvé spustenie.
+8. Logika: echo_risk a mute_for, prepnutie bypass počas behu, fronta maxsize=8 a drop stratégia.
+
+=== PRAVIDLÁ ODPOVEDE ===
+- Bez úvodu, bez chvály, bez opakovania zadania. Žiadne štýlové pripomienky.
+- Max 12 nálezov, zoradené podľa dopadu. Formát:
+  [KRITICKÉ|VÁŽNE|DROBNÉ] súbor:riadok — čo sa pokazí a za akých okolností
+  MINIMÁLNA OPRAVA: diff max 8 riadkov
+- Ak si nie si istý správaním knižnice, napíš "OVERIŤ:" a čo treba zmerať.
+  Nevymýšľaj API, ktoré v kóde nie je.
+- Nepíš, čo je v poriadku. Ak nič vážne nenájdeš, napíš "ŽIADNE VÁŽNE CHYBY".
+- Max 700 slov. Neprepisuj celé funkcie. Posledný riadok: PORADIE: 1) … 2) …
+
+Verzie: Python 3.13, PyQt6 6.12, sounddevice 0.5.6, soundcard 0.4.3, numpy 2.5,
+edge-tts 6.x, faster-whisper 1.2 (fallback, small int8 CPU).
+
+Tu je kód:
+"""
+
+
+def api_key() -> str:
+    for path in (ROOT / ".env", Path(os.path.expanduser("~/AppData/Local/hermes/.env"))):
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("GOOGLE_API_KEY="):
+                value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if value:
+                    return value
+    raise SystemExit("GOOGLE_API_KEY sa nenašiel")
+
+
+def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None) -> tuple[str, dict]:
+    key = api_key()
+    url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
+           f"{model}:generateContent?key={key}")
+    generation = {"temperature": 0.1, "maxOutputTokens": max_tokens}
+    if thinking is not None:
+        generation["thinkingConfig"] = {"thinkingBudget": thinking}
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": generation,
+    }
+    request = urllib.request.Request(url, json.dumps(body).encode("utf-8"),
+                                     {"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=600) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    candidate = data["candidates"][0]
+    parts = candidate.get("content", {}).get("parts", [])
+    text = "\n".join(p.get("text", "") for p in parts).strip()
+    return text, {"finish": candidate.get("finishReason"),
+                  "usage": data.get("usageMetadata", {})}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", default="gemini-4-hydrogen")
+    ap.add_argument("--max-tokens", type=int, default=12000,
+                    help="vrátane thinking tokenov")
+    ap.add_argument("--thinking", type=int, default=4000,
+                    help="rozpočet na uvažovanie (0 = vypnuté)")
+    ap.add_argument("--bundle", default=str(ROOT / "review_bundle.txt"))
+    ap.add_argument("--out", default=str(ROOT / "review_gemini.md"))
+    args = ap.parse_args()
+
+    bundle = Path(args.bundle).read_text(encoding="utf-8")
+    prompt = PROMPT + bundle
+    print(f"model: {args.model} | prompt znakov: {len(prompt)} (~{len(prompt)//4} tok)")
+
+    started = time.time()
+    text, meta = call(args.model, prompt, args.max_tokens, args.thinking)
+    elapsed = time.time() - started
+    usage = meta["usage"]
+
+    print(f"hotovo za {elapsed:.1f}s | finish={meta['finish']} | "
+          f"in={usage.get('promptTokenCount')} out={usage.get('candidatesTokenCount')} "
+          f"think={usage.get('thoughtsTokenCount')}")
+
+    if not text:
+        print("PRÁZDNA ODPOVEĎ — zvyšujem max-tokens a skúšam raz")
+        text, meta = call(args.model, prompt, args.max_tokens * 2, args.thinking)
+        print(f"finish={meta['finish']}")
+
+    Path(args.out).write_text(text, encoding="utf-8")
+    print(f"uložené: {args.out} ({len(text)} znakov)")
+    print("-" * 60)
+    print(text[:2000])
+    return 0 if text else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

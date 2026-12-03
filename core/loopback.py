@@ -102,7 +102,11 @@ class LoopbackStream:
     def close(self) -> None:
         self._stop.set()
         if self._thread is not None:
-            self._thread.join(timeout=1.5)
+            self._thread.join(timeout=3.0)
+        # __exit__ uvoľňuje WASAPI/COM objekt; ak record() ešte blokuje,
+        # uvoľnenie za jeho chrbtom zhodí proces alebo vráti COM chybu
+        if self._thread is not None and self._thread.is_alive():
+            return
         try:
             self._rec.__exit__(None, None, None)
         except Exception:

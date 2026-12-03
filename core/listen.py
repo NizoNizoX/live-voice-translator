@@ -112,7 +112,9 @@ class Listener:
         # zdroj môže vrátiť viac vzoriek naraz - spracuj po blokoch
         if len(mono) > n_expected * 1.5:
             step = n_expected
-            for start in range(0, len(mono) - step + 1, step):
+            # aj posledný neúplný kus sa musí spracovať, inak sa audio
+            # v každom väčšom bloku o pár vzoriek skráti
+            for start in range(0, len(mono), step):
                 self._feed(mono[start:start + step], on_utterance, on_level)
             return
 
