@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import sys
 import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -23,8 +24,10 @@ from core import devices as dev_mod                  # noqa: E402
 from core import tts as tts_mod                      # noqa: E402
 import windows_gui                                   # noqa: E402
 
-SENTENCE = ("Hello, this is the person on the other side of the call. "
-            "We need to move the meeting to Friday afternoon.")
+SENTENCES = [
+    "Hello, this is the person on the other side of the call.",
+    "We need to move the meeting to Friday afternoon, at three.",
+]
 
 
 def find_input(needle: str):
@@ -78,10 +81,14 @@ def main() -> int:
         win.listen_voice_combo.setCurrentIndex(idx)
 
     def play_call_audio() -> None:
-        mp3 = tts_mod.synthesize(SENTENCE, "en-US-AndrewNeural")
-        speech, sr = tts_mod.decode(mp3)
-        print(f"púšťam 'hovor' do kábla: {len(speech) / sr:.1f} s")
-        tts_mod.play(speech, sr, loud.index if loud else None, gain=0.8)
+        # dve vety tesne za sebou: druhá znie vtedy, keď appka prehráva
+        # preklad prvej - tak sa overí, že počas prehrávania neohluchne
+        for i, sentence in enumerate(SENTENCES, 1):
+            mp3 = tts_mod.synthesize(sentence, "en-US-AndrewNeural")
+            speech, sr = tts_mod.decode(mp3)
+            print(f"púšťam 'hovor' {i}/{len(SENTENCES)}: {len(speech) / sr:.1f} s")
+            tts_mod.play(speech, sr, loud.index if loud else None, gain=0.8)
+            time.sleep(0.6)
 
     def start() -> None:
         win.start_listening()
@@ -90,16 +97,19 @@ def main() -> int:
 
     def finish() -> None:
         log = win.log_box.toPlainText()
-        print("\n--- log (posledných 8 riadkov) ---")
-        for line in log.splitlines()[-8:]:
+        print("\n--- log (posledných 10 riadkov) ---")
+        for line in log.splitlines()[-10:]:
             print(line)
-        ok = "[" in log and ("SK]" in log or "slovak" in log.lower()) and len(log.splitlines()) > 3
+        sk = [l for l in log.splitlines() if "[SK]" in l]
+        en = [l for l in log.splitlines() if "[EN]" in l]
+        print(f"\nprepisov EN: {len(en)} | prekladov SK: {len(sk)}")
+        ok = len(sk) >= len(SENTENCES)
         win.stop_listening()
-        print("\nVYSLEDOK:", "OK" if ok else "SKONTROLUJ")
+        print("VYSLEDOK:", "OK" if ok else "SKONTROLUJ (druhá veta sa stratila?)")
         app.quit()
 
     QTimer.singleShot(600, start)
-    QTimer.singleShot(16000, finish)
+    QTimer.singleShot(26000, finish)
     return app.exec()
 
 
