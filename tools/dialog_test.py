@@ -114,6 +114,18 @@ def judge(orig: str, final: str) -> tuple[str, str]:
     return verdict, reason
 
 
+def add_noise(audio, snr_db: float):
+    """Pridá šum tak, aby reč bola o `snr_db` dB nad šumom (ako v miestnosti)."""
+    import numpy as np
+    a = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if snr_db <= 0 or a.size == 0:
+        return a
+    signal_power = float(np.mean(a ** 2)) or 1e-9
+    noise_power = signal_power / (10 ** (snr_db / 10.0))
+    noise = np.random.normal(0.0, noise_power ** 0.5, a.size).astype(np.float32)
+    return (a + noise).astype(np.float32)
+
+
 def stt_safe(stt: STTEngine, audio, sr: int, lang: str, tries: int = 4) -> str:
     """STT s čakaním na limit: test nemá padať na kvóte Groqu.
 
@@ -137,12 +149,14 @@ def similarity(a: str, b: str) -> float:
 
 
 def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
-                  res: dict, ctx: DialogueContext | None = None) -> str:
+                  res: dict, ctx: DialogueContext | None = None,
+                  noise_db: float = 0.0, rate: str = "+0%") -> str:
     """Replika prejde k protistrane a späť; vráti text, ktorý dostane hovorca."""
     tgt = LANG_MT[src]
     t0 = time.perf_counter()
-    mp3 = TTS.synthesize(text, LANG_VOICE[src])          # „čo prišlo do Mic1"
+    mp3 = TTS.synthesize(text, LANG_VOICE[src], rate=rate)   # „čo prišlo do Mic1"
     audio, sr = TTS.decode(mp3)
+    audio = add_noise(audio, noise_db)                        # šum miestnosti
     res["t_tts_in"] = round(time.perf_counter() - t0, 2)
 
     heard = stt_safe(stt, audio, sr, src)                # STT strany 1
@@ -154,8 +168,9 @@ def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
     history = ctx.history() if ctx is not None else ""
     res["mt1"] = mt.translate(heard, src, tgt, history=history)
 
-    mp3b = TTS.synthesize(res["mt1"], LANG_VOICE[tgt])   # „čo sa prehrá strane 2"
+    mp3b = TTS.synthesize(res["mt1"], LANG_VOICE[tgt], rate=rate)  # čo sa prehrá strane 2
     audio2, sr2 = TTS.decode(mp3b)
+    audio2 = add_noise(audio2, noise_db)
 
     heard2 = stt_safe(stt, audio2, sr2, tgt)             # STT protistrany
     res["stt2"] = heard2
@@ -163,14 +178,16 @@ def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
     res["mt2"] = mt.translate(heard2, tgt, src,
                               history=ctx.history() if ctx is not None else "")
 
-    mp3c = TTS.synthesize(res["mt2"], LANG_VOICE[src])   # prehratie hovorcovi
+    mp3c = TTS.synthesize(res["mt2"], LANG_VOICE[src], rate=rate)  # prehratie hovorcovi
     audio3, sr3 = TTS.decode(mp3c)
+    audio3 = add_noise(audio3, noise_db)
 
     res["final"] = stt_safe(stt, audio3, sr3, src)
     return res["final"]
 
 
-def run_dialogue(name: str, turns, runs: int) -> list[dict]:
+def run_dialogue(name: str, turns, runs: int, noise_db: float = 0.0,
+                 rate: str = "+0%") -> list[dict]:
     # limit berieme z konfigurácie: platený Developer tier má 400/min, takže
     # test nemá dôvod čakať; čakanie ostáva len ako záchranná brzda pri 429
     from core.settings import load_config
@@ -183,7 +200,8 @@ def run_dialogue(name: str, turns, runs: int) -> list[dict]:
         print(f"\n### {name} — beh {run}/{runs}")
         for i, (lang, text) in enumerate(turns, 1):
             res: dict = {}
-            final = one_direction(stt, mt, text, lang, res, ctx=ctx)
+            final = one_direction(stt, mt, text, lang, res, ctx=ctx,
+                                  noise_db=noise_db, rate=rate)
             sim = similarity(text, final)
             v, reason = judge(text, final)
             # round-trip sa vracia do TOHO ISTÉHO jazyka, preto sa dni a mesiace
@@ -207,6 +225,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dialogue", default="both", choices=["both", *DIALOGUES])
     ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--noise", type=float, default=0.0,
+                    help="SNR v dB: šum v 'mikrofóne' (napr. 12 = bežná miestnosť)")
+    ap.add_argument("--rate", default="+0%",
+                    help="rýchlosť reči pre TTS, napr. +15%% (uponáhľaný hovorca)")
     ap.add_argument("--out", default="dialog_test_result.json")
     args = ap.parse_args()
 
@@ -214,7 +236,8 @@ def main() -> int:
     t0 = time.perf_counter()
     rows: list[dict] = []
     for name in names:
-        rows += run_dialogue(name, DIALOGUES[name], args.runs)
+        rows += run_dialogue(name, DIALOGUES[name], args.runs,
+                             noise_db=args.noise, rate=args.rate)
     spent = time.perf_counter() - t0
 
     total = len(rows)

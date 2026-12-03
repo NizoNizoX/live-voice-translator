@@ -108,6 +108,27 @@ class Listener:
                 block, _ = stream.read(n)
                 self._feed(block.reshape(-1).astype(np.float32), on_utterance, on_level)
 
+    def _split_point(self, audio: np.ndarray) -> int:
+        """Index rezu v najtichšom mieste posledných ~1,5 s.
+
+        Pri dosiahnutí max_len sa nesmie rezať naslepo: rez uprostred slova
+        pokazí obe polovice. Hľadá sa preto najnižšia energia v okne 50 ms,
+        čo je prakticky medzera medzi slovami.
+        """
+        sr = self.samplerate
+        tail = min(len(audio), int(sr * 1.5))
+        if tail < int(sr * 0.3):
+            return len(audio)
+        window = max(1, int(sr * 0.05))
+        start = len(audio) - tail
+        best_idx, best_val = start + tail // 2, None
+        for idx in range(start, len(audio) - window, window):
+            val = float(np.sqrt(np.mean(audio[idx:idx + window] ** 2)))
+            if best_val is None or val < best_val:
+                best_idx, best_val = idx + window // 2, val
+        # aspoň 0,4 s musí zostať v ďalšej výpovedi
+        return min(best_idx, len(audio) - int(sr * 0.4))
+
     def _feed(self, mono: np.ndarray, on_utterance, on_level) -> None:
         n_expected = max(1, int(self.samplerate * self.block))
         dur = len(mono) / float(self.samplerate)
@@ -158,17 +179,24 @@ class Listener:
             self._speech_len += dur
             self._silence = 0.0 if loud else self._silence + dur
             self.state = "speech"
-            if self._silence >= self.silence_end or self._speech_len >= self.max_len:
+            cut_by_length = self._speech_len >= self.max_len
+            if self._silence >= self.silence_end or cut_by_length:
                 audio = np.concatenate(self._buffer).reshape(-1)
-                self._buffer = []
-                self._speaking = False
+                rest = np.zeros(0, dtype=np.float32)
+                if cut_by_length and self._silence < self.silence_end:
+                    # dlhá súvislá reč: rež v najtichšom mieste a zvyšok
+                    # nechaj plynúť do ďalšej výpovede (inak sa slovo rozdelí)
+                    idx = self._split_point(audio)
+                    audio, rest = audio[:idx], audio[idx:]
+                self._buffer = [rest] if rest.size else []
+                self._speaking = bool(rest.size)
                 utterance = Utterance(
                     audio=audio, samplerate=self.samplerate,
                     peak=float(np.abs(audio).max()) if audio.size else 0.0,
                     rms=float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0)
-                self._speech_len = 0.0
+                self._speech_len = len(rest) / float(self.samplerate)
                 self._silence = 0.0
-                self.state = "idle"
+                self.state = "speech" if rest.size else "idle"
                 if utterance.duration >= self.min_speech:
                     on_utterance(utterance)
         if on_level:

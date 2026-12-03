@@ -100,7 +100,8 @@ class GroqSTT:
         self.model = model
         self.timeout = timeout
 
-    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk",
+                   prompt_text: str = "") -> str:
         if not self.key:
             raise STTError("Chýba GROQ_API_KEY (doplň ho do .env v koreni projektu).")
         wav = to_wav_bytes(audio, samplerate)
@@ -116,6 +117,10 @@ class GroqSTT:
         data = {"model": self.model, "response_format": "verbose_json", "temperature": "0"}
         if language in SUPPORTED_LANGS:
             data["language"] = language
+        if prompt_text:
+            # Whisper `prompt` nie je otázka, ale nápoveda slovníka: drží mená
+            # (Kovostroj, Novák) a jednotky stabilné cez repliky
+            data["prompt"] = prompt_text[-200:]
 
         for attempt in range(3):
             try:
@@ -219,12 +224,13 @@ class STTEngine:
         self.local = LocalSTT(model_size) if provider in ("auto", "local") else None
         self.last_backend = "groq"
 
-    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk",
+                   prompt_text: str = "") -> str:
         if self.provider == "local" and self.local is not None:
             self.last_backend = "local"
             return self.local.transcribe(audio, samplerate, language)
         try:
-            text = self.groq.transcribe(audio, samplerate, language)
+            text = self.groq.transcribe(audio, samplerate, language, prompt_text)
             self.last_backend = "groq"
             return text
         except RateLimited:
