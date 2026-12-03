@@ -145,6 +145,7 @@ class MainWindow(QMainWindow):
     sig_ptt = pyqtSignal(str)                  # "down" / "up" z globálnej skratky
     sig_level = pyqtSignal(float, str)         # úroveň vstupu, stav pri počúvaní
     sig_listen_result = pyqtSignal(object)     # Result z režimu počúvania
+    sig_talk_result = pyqtSignal(object)       # Result z hovorenia do hovoru
 
     def __init__(self) -> None:
         super().__init__()
@@ -163,6 +164,8 @@ class MainWindow(QMainWindow):
         self._listen_lang = "en"
         self._listen_voice = "sk-SK-LukasNeural"
         self._listen_echo_risk = False
+        self._talking = False
+        self._talk_started = 0.0
 
         self.setWindowTitle(APP_TITLE)
         self.setStyleSheet(DARK)
@@ -317,6 +320,35 @@ class MainWindow(QMainWindow):
         f2.addWidget(self.listen_preset_combo, 2, 1)
         l2.addWidget(box_tr)
 
+        box_talk = QGroupBox("Hovoriť do hovoru (PTT)")
+        f3 = QGridLayout(box_talk)
+        f3.setContentsMargins(10, 14, 14, 10)
+        f3.setVerticalSpacing(8)
+        f3.addWidget(QLabel("Mikrofón:"), 0, 0)
+        self.talk_mic_combo = QComboBox()
+        f3.addWidget(self.talk_mic_combo, 0, 1)
+        f3.addWidget(QLabel("Poslať do:"), 1, 0)
+        self.talk_out_combo = QComboBox()
+        f3.addWidget(self.talk_out_combo, 1, 1)
+        f3.addWidget(QLabel("Hlas do hovoru:"), 2, 0)
+        self.talk_voice_combo = QComboBox()
+        for code in ("en", "sk", "de", "cs"):
+            for voice_id, label in VOICES[code]:
+                self.talk_voice_combo.addItem(f"{label}  ·  {voice_lang(voice_id)}", voice_id)
+        f3.addWidget(self.talk_voice_combo, 2, 1)
+        self.talk_btn = QPushButton("🎤  DRŽ A HOVOR  (pošle sa do hovoru)")
+        self.talk_btn.setMinimumHeight(64)
+        self.talk_btn.setStyleSheet(
+            "QPushButton { background:#10b981; color:#06231a; font-size:15px; font-weight:bold;"
+            " border:none; border-radius:10px; }"
+            "QPushButton:pressed { background:#0a8f66; }")
+        f3.addWidget(self.talk_btn, 3, 0, 1, 2)
+        self.talk_status = QLabel("Počúvanie beží, tlačidlo je nezávislé.")
+        self.talk_status.setWordWrap(True)
+        self.talk_status.setStyleSheet("color:#8b94a7;")
+        f3.addWidget(self.talk_status, 4, 0, 1, 2)
+        l2.addWidget(box_talk)
+
         box_run = QGroupBox("Priebežné počúvanie")
         run = QVBoxLayout(box_run)
         self.listen_btn = QPushButton("▶  Začať počúvať")
@@ -385,6 +417,7 @@ class MainWindow(QMainWindow):
         # režim počúvania hovoru
         self.sig_level.connect(self._on_level)
         self.sig_listen_result.connect(self._on_listen_result)
+        self.sig_talk_result.connect(self._on_talk_result)
         self.mode_combo.currentIndexChanged.connect(self._apply_mode)
         self.listen_btn.clicked.connect(self._toggle_listening)
         self.listen_refresh_btn.clicked.connect(lambda: self.refresh_devices(keep=False))
@@ -393,6 +426,11 @@ class MainWindow(QMainWindow):
         self.listen_lang_combo.currentIndexChanged.connect(self._save_prefs)
         self.listen_voice_combo.currentIndexChanged.connect(self._save_prefs)
         self.listen_preset_combo.currentIndexChanged.connect(self._listen_preset_changed)
+        self.talk_btn.pressed.connect(self.start_talk)
+        self.talk_btn.released.connect(self.stop_talk)
+        self.talk_mic_combo.currentIndexChanged.connect(self._save_prefs)
+        self.talk_out_combo.currentIndexChanged.connect(self._save_prefs)
+        self.talk_voice_combo.currentIndexChanged.connect(self._save_prefs)
 
     # ------------------------------------------------------- nastavenia
     def refresh_devices(self, keep: bool = True) -> None:
@@ -407,9 +445,11 @@ class MainWindow(QMainWindow):
         for dev in dev_mod.inputs():
             self.in_combo.addItem(dev.label(), (dev.name, dev.hostapi))
             self.listen_in_combo.addItem(dev.label(), (dev.name, dev.hostapi))
+            self.talk_mic_combo.addItem(dev.label(), (dev.name, dev.hostapi))
         for dev in dev_mod.outputs():
             self.out_combo.addItem(dev.label(), (dev.name, dev.hostapi))
             self.listen_out_combo.addItem(dev.label(), (dev.name, dev.hostapi))
+            self.talk_out_combo.addItem(dev.label(), (dev.name, dev.hostapi))
 
         target_in = cur_in if keep and cur_in else (self.cfg["input_name"], self.cfg["input_hostapi"])
         target_out = cur_out if keep and cur_out else (self.cfg["output_name"], self.cfg["output_hostapi"])
@@ -424,6 +464,13 @@ class MainWindow(QMainWindow):
                             prefer=("stereo mix", "cable output", "loopback"))
         self._select_device(self.listen_out_combo, dev_mod.outputs(), *lout,
                             prefer=("headphones", "headset", "slúchadlá"))
+        # hovorenie do hovoru: mikrofón headsetu, výstup do kábla
+        self._select_device(self.talk_mic_combo, dev_mod.inputs(),
+                            self.cfg.get("talk_mic_name", ""), self.cfg.get("talk_mic_hostapi", ""),
+                            prefer=("headset", "microphone", "mikrofón"))
+        self._select_device(self.talk_out_combo, dev_mod.outputs(),
+                            self.cfg.get("talk_out_name", ""), self.cfg.get("talk_out_hostapi", ""),
+                            prefer=("cable input", "cable"))
 
         for combo in (self.in_combo, self.out_combo, self.listen_in_combo, self.listen_out_combo):
             combo.blockSignals(False)
@@ -487,6 +534,9 @@ class MainWindow(QMainWindow):
         idx = self.listen_preset_combo.findData(self.cfg.get("listen_preset", "fast"))
         if idx >= 0:
             self.listen_preset_combo.setCurrentIndex(idx)
+        idx = self.talk_voice_combo.findData(self.cfg.get("talk_voice", "en-US-AndrewNeural"))
+        if idx >= 0:
+            self.talk_voice_combo.setCurrentIndex(idx)
 
     def _save_prefs(self) -> None:
         in_data = self.in_combo.currentData() or ("", "")
@@ -505,6 +555,11 @@ class MainWindow(QMainWindow):
             "listen_lang": self.listen_lang_combo.currentData() or "en",
             "listen_voice": self.listen_voice_combo.currentData() or "sk-SK-LukasNeural",
             "listen_preset": self.listen_preset_combo.currentData() or "fast",
+            "talk_mic_name": (self.talk_mic_combo.currentData() or ("", ""))[0],
+            "talk_mic_hostapi": (self.talk_mic_combo.currentData() or ("", ""))[1],
+            "talk_out_name": (self.talk_out_combo.currentData() or ("", ""))[0],
+            "talk_out_hostapi": (self.talk_out_combo.currentData() or ("", ""))[1],
+            "talk_voice": self.talk_voice_combo.currentData() or "en-US-AndrewNeural",
         })
         save_config(self.cfg)
 
@@ -669,6 +724,76 @@ class MainWindow(QMainWindow):
                      f"(ticho {params['silence_end']:.2f} s, max {params['max_len']:.0f} s)",
                      "#8ab4f8")
         self._save_prefs()
+
+    # ------------------------------- hovorenie do hovoru počas počúvania
+    def start_talk(self) -> None:
+        """Držanie tlačidla: nahrávaj seba, počúvanie beží ďalej."""
+        if self._talking:
+            return
+        data = self.talk_mic_combo.currentData()
+        mic = dev_mod.find(dev_mod.inputs(), *data) if data else None
+        if mic is None:
+            self.log("Nie je vybraný mikrofón pre hovorenie.", "#f4776b")
+            return
+        try:
+            self.recorder.open(mic.index)
+        except RuntimeError as exc:
+            self.log(str(exc), "#f4776b")
+            return
+        self.recorder.start_capture()
+        self._talking = True
+        self._talk_started = time.perf_counter()
+        self.talk_btn.setText("● NAHRÁVAM…  (pusti)")
+        self.talk_status.setText("● Nahrávam — počúvanie beží ďalej.")
+        self.talk_status.setStyleSheet("color:#f4776b;")
+
+    def stop_talk(self) -> None:
+        if not self._talking:
+            return
+        self._talking = False
+        audio, sr = self.recorder.stop_capture()
+        dur = len(audio) / sr if sr else 0.0
+        self.talk_btn.setText("🎤  DRŽ A HOVOR  (pošle sa do hovoru)")
+        if dur < 0.3:
+            self.talk_status.setText("Príliš krátke – nič sa neposlalo.")
+            self.talk_status.setStyleSheet("color:#f5b455;")
+            return
+        self.talk_status.setText(f"⏳ Prekladám {dur:.1f} s…")
+        self.talk_status.setStyleSheet("color:#f5b455;")
+        threading.Thread(target=self._talk_work, args=(audio, sr), daemon=True).start()
+
+    def _talk_work(self, audio: np.ndarray, sr: int) -> None:
+        data = self.talk_out_combo.currentData()
+        out_dev = dev_mod.find(dev_mod.outputs(), *data) if data else None
+        voice = self.talk_voice_combo.currentData() or "en-US-AndrewNeural"
+        in_data = (self.listen_in_combo.currentData() or ("", ""))[0] or ""
+        same_cable = (out_dev is not None and "cable" in (out_dev.name or "").lower()
+                      and "cable" in in_data.lower())
+        # keď posielame do toho istého kábla, ktorý počúvame, na čas prehratia
+        # sa počúvanie utlmí - inak by appka prekladala sama seba
+        on_play = None
+        if same_cable and self.listener is not None:
+            on_play = lambda dur, l=self.listener: l.mute_for(dur + 0.4)  # noqa: E731
+        try:
+            res = self.pipeline.process(
+                audio, sr, "sk", voice, out_dev.index if out_dev else None,
+                emit=lambda s, t: self.sig_event.emit(s, t), on_play=on_play)
+        except Exception as exc:
+            res = Result()
+            res.warnings.append(f"Chyba: {exc}")
+        self.sig_talk_result.emit(res)
+
+    def _on_talk_result(self, res: Result) -> None:
+        if res.warnings and not res.translation:
+            self.talk_status.setText(res.warnings[-1][:110])
+            self.talk_status.setStyleSheet("color:#f5b455;")
+            return
+        if res.translation:
+            self.talk_status.setText(f"✔ Poslané: {res.translation[:80]}")
+            self.talk_status.setStyleSheet("color:#7dd3a0;")
+        else:
+            self.talk_status.setText("Nerozpoznané – skús znova.")
+            self.talk_status.setStyleSheet("color:#f5b455;")
 
     def _toggle_hotkey(self, on: bool) -> None:
         self._hotkey_on = bool(on and _keyboard is not None)

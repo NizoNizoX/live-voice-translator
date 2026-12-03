@@ -60,6 +60,11 @@ DEFAULT_CONFIG = {
     "listen_lang": "en",
     "listen_voice": "sk-SK-LukasNeural",
     "listen_preset": "fast",         # fast | balanced | calm
+    "talk_mic_name": "",
+    "talk_mic_hostapi": "",
+    "talk_out_name": "",
+    "talk_out_hostapi": "",
+    "talk_voice": "en-US-AndrewNeural",
 }
 
 #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
