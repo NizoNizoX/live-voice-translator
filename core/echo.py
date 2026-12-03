@@ -1,0 +1,99 @@
+"""Potlačenie ozveny: appka nemá prekladať to, čo práve sama prehrala.
+
+Typický scenár z praxe: kanál 2 prehrá slovenský preklad do slúchadiel,
+mikrofón tých istých slúchadiel (kanál 1) ho zachytí a Whisper prepíše ako
+novú výpoveď. Výsledok je slučka „Ďakujem za pozornosť" donekonečna.
+
+Riešenie nie je utlmiť mikrofón (človek môže práve hovoriť), ale porovnať
+prepis s tým, čo iný kanál prehral v posledných sekundách. Zhoda na úrovni
+normalizovaného textu znamená ozvenu.
+"""
+from __future__ import annotations
+
+import threading
+import time
+import unicodedata
+from difflib import SequenceMatcher
+
+#: ako dlho po prehraní sa text ešte považuje za ozvenu
+WINDOW_SEC = 12.0
+#: podobnosť, od ktorej ide o ten istý text (0-1)
+SIMILARITY = 0.82
+
+
+def _norm(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join("".join(ch for ch in text.lower() if ch.isalnum() or ch.isspace()).split())
+
+
+class EchoGuard:
+    """Pamäť toho, čo appka sama prehrala (spoločná pre všetky kanály)."""
+
+    def __init__(self, window: float = WINDOW_SEC, similarity: float = SIMILARITY) -> None:
+        self.window = float(window)
+        self.similarity = float(similarity)
+        self._lock = threading.Lock()
+        self._spoken: list[tuple[float, str, str]] = []      # (čas, kanál, text)
+
+    def register(self, channel: str, text: str) -> None:
+        """Zapamätá prehraný text (volá sa pri odovzdaní do prehrávania)."""
+        norm = _norm(text)
+        if len(norm) < 4:
+            return
+        now = time.monotonic()
+        with self._lock:
+            self._spoken.append((now, channel, norm))
+            self._spoken = [x for x in self._spoken if now - x[0] <= self.window][-40:]
+
+    def is_echo(self, channel: str, text: str) -> bool:
+        """True = text je ozvena prehratia z INÉHO kanála."""
+        norm = _norm(text)
+        if len(norm) < 4:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            self._spoken = [x for x in self._spoken if now - x[0] <= self.window]
+            recent = [(t, ch, txt) for t, ch, txt in self._spoken if ch != channel]
+        for _t, _ch, spoken in recent:
+            if norm == spoken:
+                return True
+            if SequenceMatcher(None, norm, spoken).ratio() >= self.similarity:
+                return True
+            # ozvena býva aj skrátená: "ďakujem" vs "ďakujem za pozornosť"
+            if len(norm) >= 6 and (norm in spoken or spoken in norm):
+                return True
+        return False
+
+    def clear(self) -> None:
+        with self._lock:
+            self._spoken.clear()
+
+
+class RepeatGuard:
+    """Zachytí slučku Whisperu: tá istá fráza stále dookola.
+
+    Whisper na tichu alebo šume opakuje naučené frázy ("Ďakujem za pozornosť.")
+    aj keď sa nič nepovie. Ak sa rovnaký text vráti trikrát v okne, ďalšie
+    výskyty sa zahadzujú.
+    """
+
+    def __init__(self, window: float = 15.0, limit: int = 3) -> None:
+        self.window = float(window)
+        self.limit = int(limit)
+        self._lock = threading.Lock()
+        self._seen: dict[str, list[float]] = {}
+
+    def is_repeat(self, channel: str, text: str) -> bool:
+        norm = _norm(text)
+        if len(norm) < 4:
+            return False
+        now = time.monotonic()
+        key = f"{channel}|{norm}"
+        with self._lock:
+            times = [t for t in self._seen.get(key, []) if now - t <= self.window]
+            times.append(now)
+            self._seen[key] = times
+            if len(self._seen) > 200:
+                self._seen = {k: v for k, v in self._seen.items() if v and now - v[-1] <= self.window}
+        return len(times) > self.limit

@@ -88,7 +88,12 @@ def is_hallucination(text: str, peak: float | None = None,
             return False           # hlasná a nezvyčajná veta = reč
 
     if content in HALLUCINATIONS:
-        return quiet               # potichu = halucinácia, nahlas = skutočná veta
+        # Pri známych frázach nestačí vysoký PEAK: jeden klik alebo prasknutie
+        # dá peak 0,08 s rms 0,002 a Whisper na ňom vyrobí "Ďakujem za
+        # pozornosť." Skutočná reč má energiu súvislú, teda aj RMS.
+        if peak is not None and rms is not None:
+            return not (peak >= SPEECH_PEAK and rms >= SPEECH_RMS)
+        return quiet
 
     words = content.split()
     if len(words) >= 6 and len(set(words)) <= 2:
