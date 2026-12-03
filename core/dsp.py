@@ -71,6 +71,8 @@ class StreamingResampler:
         positions = positions[positions <= last]
         out = np.interp(positions, np.arange(x.size, dtype=np.float64), x).astype(np.float32)
 
-        self.phase = self.phase + count * self.step - last
+        # posun fázy podľa toho, koľko vzoriek sa naozaj vyrobilo (positions
+        # sa filtrujú, takže count a len(positions) sa môžu líšiť o 1)
+        self.phase = self.phase + len(positions) * self.step - last
         self.prev = float(block[-1])
         return out

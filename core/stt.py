@@ -190,11 +190,14 @@ class LocalSTT:
                                           samplerate, SAMPLE_RATE))
         if samples.size < SAMPLE_RATE * 0.2:
             return ""
+        # POZOR: transcribe() vracia lenivý generátor - skutočná práca
+        # (ctranslate2) prebieha až pri iterácii, preto musí byť iterácia
+        # vnútri zámku, inak dve vlákna volajú model naraz
         with LocalSTT._transcribe_lock:
             segments, _ = model.transcribe(
                 samples, language=language if language in SUPPORTED_LANGS else None,
                 beam_size=1, vad_filter=True, condition_on_previous_text=False)
-        return " ".join(seg.text.strip() for seg in segments).strip()
+            return " ".join(seg.text.strip() for seg in segments).strip()
 
 
 class STTEngine:

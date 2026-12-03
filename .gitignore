@@ -14,6 +14,7 @@ gui_smoke*.png
 tools/ukazka_gui.png
 crash.log
 review_bundle.txt
+review_gemini.md
 *.wav
 *.mp3
 

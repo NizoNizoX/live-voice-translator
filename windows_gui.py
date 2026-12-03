@@ -146,8 +146,10 @@ class ChannelRunner:
         q: queue.Queue = queue.Queue(maxsize=8)
         self.queue = q
 
+        stop_ev = self._stop
         if self.bypass:
-            self.thread = threading.Thread(target=self._passthrough_loop, daemon=True)
+            self.thread = threading.Thread(target=self._passthrough_loop, args=(stop_ev,),
+                                           daemon=True)
             self.thread.start()
             return
 
@@ -161,8 +163,10 @@ class ChannelRunner:
             return
 
         self.listener = listener
-        self.thread = threading.Thread(target=self._listen_loop, args=(listener, q), daemon=True)
-        self.worker = threading.Thread(target=self._work_loop, args=(listener, q), daemon=True)
+        self.thread = threading.Thread(target=self._listen_loop, args=(listener, q, stop_ev),
+                                       daemon=True)
+        self.worker = threading.Thread(target=self._work_loop, args=(listener, q, stop_ev),
+                                       daemon=True)
         self.thread.start()
         self.worker.start()
 
@@ -188,7 +192,7 @@ class ChannelRunner:
         return self.thread is not None and self.thread.is_alive()
 
     # --- preklad
-    def _listen_loop(self, listener: Listener, q: queue.Queue) -> None:
+    def _listen_loop(self, listener: Listener, q: queue.Queue, stop_ev: threading.Event) -> None:
         try:
             listener.run(lambda u: self._enqueue(q, u),
                          on_level=lambda p, s: self.emit(("level", self.name, p, s)))
@@ -207,8 +211,11 @@ class ChannelRunner:
             except Exception:
                 pass
 
-    def _work_loop(self, listener: Listener, q: queue.Queue) -> None:
-        while not self._stop.is_set():
+    def _work_loop(self, listener: Listener, q: queue.Queue,
+                   stop_ev: threading.Event) -> None:
+        # stop_ev je vlastný tomuto spusteniu: self._stop sa pri reštarte
+        # prepíše novým (nenastaveným) eventom a staré vlákno by bežalo ďalej
+        while not stop_ev.is_set():
             try:
                 utterance = q.get(timeout=0.2)
             except queue.Empty:
@@ -230,11 +237,11 @@ class ChannelRunner:
                 res = Result()
                 res.warnings.append(f"Chyba: {exc}")
             self.emit(("result", self.name, res))
-            if self._stop.is_set():
+            if stop_ev.is_set():
                 return
 
     # --- bypass: vstup -> výstup bez prekladu
-    def _passthrough_loop(self) -> None:
+    def _passthrough_loop(self, stop_ev: threading.Event) -> None:
         source = None
         in_stream = None
         resampler = None
@@ -269,7 +276,7 @@ class ChannelRunner:
             with sd.OutputStream(device=self.out_index, samplerate=out_sr, channels=1,
                                  dtype="float32", blocksize=n) as out:
                 self.log(f"{self.name}: LEN PRESÚVAM {in_sr} → {out_sr} Hz", "#8ab4f8")
-                while not self._stop.is_set():
+                while not stop_ev.is_set():
                     block = read(n)
                     if block.size == 0:
                         time.sleep(0.01)
@@ -326,9 +333,7 @@ class MainWindow(QMainWindow):
         self.sig_log.connect(self.log)
         self.sig_event.connect(self._on_event)
         self.sig_level.connect(self._on_level)
-        self._refresh_devices()
-        self._restore()
-        self._apply_all(save=False)
+        self._refresh_devices()      # vnútri už robí _restore + _apply_all
         self.log("Oba kanály bežia. Tlačidlo prepína 'prekladá' / 'len presúva'.", "#7dd3a0")
 
     # ---------------------------------------------------------------- UI
@@ -535,6 +540,11 @@ class MainWindow(QMainWindow):
         spec = w["in"].currentData()
         out = w["out"].currentData()
         if not spec or not out:
+            # zariadenie zmizlo (napr. odpojený Bluetooth): staré vlákna
+            # nesmú zostať bežať na neplatnom zariadení
+            runner.stop()
+            w["state"].setText("○ bez zariadenia")
+            w["state"].setStyleSheet("color:#f4776b; font-weight:bold;")
             return
         runner.configure(spec, w["lang"].currentData() or "sk",
                          w["voice"].currentData() or "en-US-AriaNeural",

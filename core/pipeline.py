@@ -5,6 +5,7 @@ volajúci (GUI alebo CLI). Každý krok hlási priebeh cez `emit(stage, text)`.
 """
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -56,6 +57,7 @@ class VoicePipeline:
                                     max_per_minute=int(cfg.get("stt_max_per_minute", 18)))
         self.filter_hallucinations = bool(cfg.get("stt_filter_hallucinations", True))
         self._last_backend = "groq"
+        self._backend_lock = threading.Lock()
         self.translator = translator or DeepSeekTranslator()
         if min_seconds is not None:
             self.MIN_SECONDS = float(min_seconds)
@@ -96,8 +98,11 @@ class VoicePipeline:
             return res
         res.t_stt = time.perf_counter() - t0
         backend = getattr(self.stt, "last_backend", "groq")
-        if backend != self._last_backend:
-            self._last_backend = backend
+        with self._backend_lock:                 # pipeline je zdieľaný oboma kanálmi
+            changed = backend != self._last_backend
+            if changed:
+                self._last_backend = backend
+        if changed:
             emit("warn", "Groq limit vyčerpaný – prepis beží lokálne (pomalšie, menej presné)."
                  if backend == "local" else "Prepis späť na Groq.")
         if not res.text or len(res.text.strip()) < 2:
