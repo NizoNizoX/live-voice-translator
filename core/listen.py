@@ -26,6 +26,7 @@ class Utterance:
     audio: np.ndarray
     samplerate: int
     peak: float
+    rms: float = 0.0
 
     @property
     def duration(self) -> float:
@@ -156,8 +157,10 @@ class Listener:
                 audio = np.concatenate(self._buffer).reshape(-1)
                 self._buffer = []
                 self._speaking = False
-                utterance = Utterance(audio=audio, samplerate=self.samplerate,
-                                      peak=float(np.abs(audio).max()) if audio.size else 0.0)
+                utterance = Utterance(
+                    audio=audio, samplerate=self.samplerate,
+                    peak=float(np.abs(audio).max()) if audio.size else 0.0,
+                    rms=float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0)
                 self._speech_len = 0.0
                 self._silence = 0.0
                 self.state = "idle"

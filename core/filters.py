@@ -3,7 +3,11 @@
 Whisper na tichu, šume alebo hudbe rád „vymyslí" zdvorilostné frázy —
 najčastejšie „Thank you for your attention", „Ďakujem", „Subtitles by…".
 V hovore sa to prejaví ako nekonečné „Ďakujem → Thank you → Ďakujem".
-Preto sa krátke a známe halucinácie zahadzujú ešte pred prekladom.
+
+Rozhoduje sa podľa **energie konkrétnej výpovede**:
+- ticho/šum + známa fráza  -> halucinácia, zahodiť
+- hlasná výpoveď            -> reč, nechať prejsť (aj keď je to „ďakujem")
+- úlomky do 3 písmen        -> zahodiť vždy, nemá čo prekladať
 """
 from __future__ import annotations
 
@@ -16,11 +20,15 @@ HALLUCINATIONS = {
     "thank you for your attention", "thanks for watching", "please subscribe",
     "subscribe to my channel", "subtitles by", "subs by", "amara org",
     "you", "bye", "bye bye", "okay", "ok", "so", "yeah", "hmm", "mm",
-    "dakujem", "dakujem za pozornost", "dakujem za pozornosť", "dakujem pekne",
-    "děkuji", "dekuji", "titulky", "titulky vytvoril", "preklad",
-    "prosim", "prosím", "ahoj", "dobry den",
-    "you mark", "it s", "the end", "so", "and",
+    "dakujem", "dakujem za pozornost", "dakujem pekne", "dakujem vam",
+    "dekuji", "titulky", "titulky vytvoril", "preklad", "prelozil",
+    "prosim", "ahoj", "dobry den", "you mark", "it s", "the end", "and",
 }
+
+#: nad týmito hodnotami ide o skutočnú reč (na tomto stroji: reč peak ~0,2-0,3,
+#: ticho a šum pod 0,01)
+SPEECH_PEAK = 0.05
+SPEECH_RMS = 0.008
 
 _PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
 _SPACES = re.compile(r"\s+")
@@ -34,19 +42,43 @@ def normalise(text: str) -> str:
     return _SPACES.sub(" ", text).strip()
 
 
-def is_hallucination(text: str) -> bool:
-    t = normalise(text)
-    if not t:
+def _content(text: str) -> str:
+    """Bez jednopísmenkových úlomkov ("It's" -> "it")."""
+    return " ".join(w for w in normalise(text).split() if len(w) > 1)
+
+
+def is_tiny(text: str) -> bool:
+    """Úlomky bez informácie ("S.", "It's", "ok") - zahadzujú sa vždy."""
+    letters = sum(1 for ch in _content(text) if ch.isalpha())
+    return letters < 3
+
+
+def is_hallucination(text: str, peak: float | None = None,
+                     rms: float | None = None) -> bool:
+    """True = zahodiť výpoveď.
+
+    Ak je známa fráza, ale výpoveď mala energiu reči, berie sa ako skutočná
+    reč — inak by sa stratilo aj naozaj povedané „ďakujem".
+    """
+    if is_tiny(text):
         return True
-    # jednopísmenkové úlomky ("S.", "It's" -> "it s") nesú nulovú informáciu
-    words = [w for w in t.split() if len(w) > 1]
-    t = " ".join(words)
-    letters = sum(1 for ch in t if ch.isalpha())
-    if letters < 3:
+
+    content = _content(text)
+    if not content:
         return True
-    if t in HALLUCINATIONS:
-        return True
-    # tá istá fráza trikrát za sebou: "thank you thank you thank you"
+
+    quiet = True
+    if peak is not None or rms is not None:
+        loud = ((peak is not None and peak >= SPEECH_PEAK)
+                or (rms is not None and rms >= SPEECH_RMS))
+        quiet = not loud
+        if loud and content not in HALLUCINATIONS:
+            return False           # hlasná a nezvyčajná veta = reč
+
+    if content in HALLUCINATIONS:
+        return quiet               # potichu = halucinácia, nahlas = skutočná veta
+
+    words = content.split()
     if len(words) >= 6 and len(set(words)) <= 2:
-        return True
+        return True                # "thank you thank you thank you ..."
     return False

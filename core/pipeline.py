@@ -104,11 +104,15 @@ class VoicePipeline:
             res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
             emit("warn", res.warnings[-1])
             return res
-        if self.filter_hallucinations and is_hallucination(res.text):
-            res.warnings.append(f"Ticho/šum – ignorované: „{res.text[:40]}\"")
-            emit("warn", res.warnings[-1])
-            res.text = ""
-            return res
+        if self.filter_hallucinations:
+            peak = dsp.peak(audio)
+            rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+            if is_hallucination(res.text, peak=peak, rms=rms):
+                res.warnings.append(
+                    f"Zahodené (energia peak {peak:.3f}, rms {rms:.4f}): „{res.text[:40]}\"")
+                emit("warn", res.warnings[-1])
+                res.text = ""
+                return res
         emit("stt", f"[{src_lang.upper()}] {res.text}")
 
         tgt = voice_lang(voice)
