@@ -105,7 +105,9 @@ class GroqSTT:
         if not BUCKET.acquire():
             raise RateLimited("Groq limit 20/min vyčerpaný.")
 
-        data = {"model": self.model, "response_format": "text", "temperature": "0"}
+        # verbose_json nesie no_speech_prob a avg_logprob - podla nich sa daju
+        # zahodit segmenty, ktore Whisper vymyslel na sume
+        data = {"model": self.model, "response_format": "verbose_json", "temperature": "0"}
         if language in SUPPORTED_LANGS:
             data["language"] = language
 
@@ -123,7 +125,7 @@ class GroqSTT:
                 raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
 
             if res.status_code == 200:
-                return res.text.strip()
+                return self._parse(res)
             if res.status_code == 429:
                 if attempt == 2:
                     raise RateLimited("Groq 429: limit vyčerpaný.")
@@ -136,6 +138,28 @@ class GroqSTT:
                 continue
             raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
         raise RateLimited("Groq 429: limit vyčerpaný.")
+
+    @staticmethod
+    def _parse(response) -> str:
+        """Poskladá text zo segmentov; tie s vysokým no_speech_prob zahodí."""
+        try:
+            payload = response.json()
+        except ValueError:
+            return response.text.strip()
+        segments = payload.get("segments") or []
+        if not segments:
+            return (payload.get("text") or "").strip()
+        keep: list[str] = []
+        for seg in segments:
+            text = (seg.get("text") or "").strip()
+            if not text:
+                continue
+            if float(seg.get("no_speech_prob") or 0.0) > 0.55:
+                continue
+            if float(seg.get("avg_logprob") or 0.0) < -1.0:
+                continue
+            keep.append(text)
+        return " ".join(keep).strip()
 
 
 class LocalSTT:

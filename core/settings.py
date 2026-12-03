@@ -67,15 +67,19 @@ DEFAULT_CONFIG = {
     "talk_voice": "en-US-AndrewNeural",
     "stt_provider": "auto",   # auto | groq | local
     "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
+    "stt_filter_hallucinations": True,
 }
 
 #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
 #: volaní API a občas odseknutá veta; dlhšie kusy = plynulejší preklad, ale
 #: človek čaká, kým druhý domluví.
 LISTEN_PRESETS = {
-    "fast": {"min_speech": 0.15, "silence_end": 0.30, "max_len": 5.0, "rel": 2.2},
-    "balanced": {"min_speech": 0.25, "silence_end": 0.45, "max_len": 8.0, "rel": 2.6},
-    "calm": {"min_speech": 0.35, "silence_end": 0.60, "max_len": 12.0, "rel": 3.0},
+    "fast": {"min_speech": 0.30, "silence_end": 0.35, "max_len": 5.0, "rel": 2.6,
+             "floor_rms": 0.006, "rel_rms": 2.8},
+    "balanced": {"min_speech": 0.35, "silence_end": 0.45, "max_len": 8.0, "rel": 2.8,
+                 "floor_rms": 0.005, "rel_rms": 2.5},
+    "calm": {"min_speech": 0.40, "silence_end": 0.60, "max_len": 12.0, "rel": 3.0,
+             "floor_rms": 0.005, "rel_rms": 2.5},
 }
 
 

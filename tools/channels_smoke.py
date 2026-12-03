@@ -17,6 +17,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+try:  # konzola Windows je cp1250 a padá na znakoch ako "→"
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 from PyQt6.QtCore import QTimer                        # noqa: E402
 from PyQt6.QtWidgets import QApplication               # noqa: E402
