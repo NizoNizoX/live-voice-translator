@@ -11,6 +11,7 @@ device_settings.json
 
 # výstupy testov
 gui_smoke*.png
+tools/ukazka_gui.png
 *.wav
 *.mp3
 
