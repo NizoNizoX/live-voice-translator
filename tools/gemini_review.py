@@ -179,6 +179,8 @@ def main() -> int:
                     help="rozpočet na uvažovanie v tokenoch (0 = vypnuté); ignorované s --level")
     ap.add_argument("--level", default=None, choices=["low", "medium", "high"],
                     help="úroveň uvažovania namiesto tokenového rozpočtu")
+    ap.add_argument("--question", default=None,
+                    help="voľná otázka bez kódu (architektúra, návrh) - najlacnejší režim")
     ap.add_argument("--repo", action="store_true",
                     help="nechaj model čítať súbory z GitHubu cez url_context")
     ap.add_argument("--ask", default=None,
@@ -189,7 +191,10 @@ def main() -> int:
     ap.add_argument("--out", default=str(ROOT / "review_gemini.md"))
     args = ap.parse_args()
 
-    if args.repo:
+    if args.question:
+        prompt = args.question
+        print(f"otázka bez kódu: {len(prompt)} znakov")
+    elif args.repo:
         rows = []
         for path in sorted(ROOT.glob("*.py")) + sorted((ROOT / "core").glob("*.py")):
             if path.name.startswith("_"):
