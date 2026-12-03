@@ -101,6 +101,28 @@ Appka má dva režimy; prepínaš ich hore v okne.
 > treba druhý kábel (VB-CABLE A+B alebo VoiceMeeter) alebo nechať protistranu
 > hrať do slúchadiel a appku počúvať cez `Stereo Mix`.
 
+
+## Dva paralelné prekladače (odporúčané zapojenie)
+
+Obe vetvy bežia **súčasne**, netreba nič prepínať:
+
+| vetva | vstup | výstup | kým to počuť |
+|---|---|---|---|
+| **Protistrana → ja** | `Speakers (Realtek) [Loopback]` | slúchadlá | ty (slovenský hlas) |
+| **Ja → hovor** (PTT) | mikrofón headsetu | `CABLE Input` | protistrana v Teams |
+
+V Teams na PC: **reproduktor = `Speakers (Realtek)`**, **mikrofón = `CABLE Output (VB-Audio)`**.
+
+Zvuk hovoru sa berie cez **WASAPI loopback** (knižnica `soundcard`), takže druhý
+virtuálny kábel netreba. Kábel `VB-CABLE` slúži len na cestu do hovoru.
+
+**Prečo práve takto:** loopback číta to, čo zariadenie prehráva. Keď Teams hrá do
+reproduktorov a slovenský preklad ide do slúchadiel, nič sa nenahráva dvakrát.
+Keby oboje išlo do slúchadiel, appka na čas prehrávania ohluchne (spätná väzba).
+
+Pozor: loopback zachytí **všetko**, čo PC prehráva (hudba, notifikácie). Ak chceš
+izolovať len hovor, treba druhý kábel — VB-CABLE A+B (donateware, 15 $ + reboot).
+
 ## Obmedzenia, ktoré treba poznať
 
 - **Smerovanie do Teams** vyžaduje nainštalovaný virtuálny audio kábel (napr. VB-CABLE):
