@@ -129,7 +129,6 @@ REPO_PROMPT = """Si senior Python/audio engineer. Repozitár (verejný) si preč
 URL - používaj výhradne surové súbory, nie HTML stránky:
 
 {catalog}
-základ URL: {base}
 
 Úloha: {task}
 
@@ -155,6 +154,8 @@ def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": generation,
     }
+    if url_tools:
+        body["tools"] = [{"url_context": {}}]        # model si súbory otvorí sám
     request = urllib.request.Request(url, json.dumps(body).encode("utf-8"),
                                      {"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=600) as response:
@@ -162,8 +163,11 @@ def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
     candidate = data["candidates"][0]
     parts = candidate.get("content", {}).get("parts", [])
     text = "\n".join(p.get("text", "") for p in parts).strip()
+    urls = [m.get("retrievedUrl") for m in
+            (candidate.get("urlContextMetadata", {}) or {}).get("urlMetadata", [])
+            if m.get("urlRetrievalStatus", "").endswith("SUCCESS")]
     return text, {"finish": candidate.get("finishReason"),
-                  "usage": data.get("usageMetadata", {})}
+                  "usage": data.get("usageMetadata", {}), "urls": urls}
 
 
 def main() -> int:
@@ -197,10 +201,12 @@ def main() -> int:
                     first = line[:70]
                     break
             rel = path.relative_to(ROOT).as_posix()
-            rows.append(f"- {rel} ({len(path.read_text(encoding='utf-8').splitlines())} r.) {first}")
+            # celé URL musia byť v prompte doslovne - model si ich sám
+            # neposkladá, url_context odmieta konštruované adresy
+            rows.append(f"- {REPO_BASE}{rel} ({len(path.read_text(encoding='utf-8').splitlines())} r.) {first}")
         task = args.ask or ("Prejdi architektúru a nájdi najkritickejšie miesta "
                             "(súbežnosť, latencia, uvoľňovanie prostriedkov).")
-        prompt = REPO_PROMPT.format(catalog="\n".join(rows), base=REPO_BASE, task=task)
+        prompt = REPO_PROMPT.format(catalog="\n".join(rows), task=task)
         print(f"repo režim: {len(rows)} súborov v katalógu, otázka: {task[:60]}")
     elif args.batch:
         files = BATCHES[args.batch]
@@ -231,6 +237,8 @@ def main() -> int:
     elapsed = time.time() - started
     usage = meta["usage"]
 
+    if meta.get("urls"):
+        print("stiahnuté:", ", ".join(u.rsplit('/', 1)[-1] for u in meta["urls"]))
     print(f"hotovo za {elapsed:.1f}s | finish={meta['finish']} | "
           f"in={usage.get('promptTokenCount')} out={usage.get('candidatesTokenCount')} "
           f"think={usage.get('thoughtsTokenCount')}")

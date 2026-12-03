@@ -28,6 +28,23 @@ from core.dsp import StreamingResampler, resample_fft  # noqa: E402
 
 
 def test_config() -> bool:
+    # test beží nad dočasným súborom: ostrý translator_config.json sa nesmie
+    # prepísať (raz sa tak stratilo nastavenie zariadení používateľa)
+    import tempfile
+    tmp = Path(tempfile.gettempdir()) / "lvt_review_fixes.json"
+    real = S.CONFIG_JSON
+    S.CONFIG_JSON = tmp
+    try:
+        return _test_config_body()
+    finally:
+        S.CONFIG_JSON = real
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _test_config_body() -> bool:
     cfg = S.load_config()
     cfg["ch1_in"] = ["Test Mic", "Windows WASAPI"]
     cfg["ch1_out"] = ["CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI"]

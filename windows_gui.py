@@ -411,7 +411,9 @@ class MainWindow(QMainWindow):
             self.runners[key] = runner
 
             for widget in (in_combo, lang_combo, out_combo, voice_combo):
-                widget.currentIndexChanged.connect(lambda _=0, k=key: self._apply_channel(k))
+                # user=True: zmenu spravil človek, takže sa má uložiť aj zariadenie
+                widget.currentIndexChanged.connect(
+                    lambda _=0, k=key: self._apply_channel(k, user=True))
 
         self.mode_btn = QPushButton()
         self.mode_btn.setMinimumHeight(48)
@@ -475,7 +477,10 @@ class MainWindow(QMainWindow):
                 combo.blockSignals(True)
             saved_in = self.cfg.get(f"{key}_in")
             if saved_in:
-                self._select_in(w["in"], saved_in)
+                if not self._select_in(w["in"], saved_in):
+                    self.log(f"{key}: uložený vstup {saved_in} nie je pripojený — "
+                             f"používam náhradu (uložená voľba zostáva)", "#f5b455")
+                    self._pick_by_name(w["in"], defaults[key]["in"])
             else:
                 self._pick_by_name(w["in"], defaults[key]["in"])
             idx = w["lang"].findData(self.cfg.get(f"{key}_lang", src_lang))
@@ -483,7 +488,10 @@ class MainWindow(QMainWindow):
                 w["lang"].setCurrentIndex(idx)
             saved_out = self.cfg.get(f"{key}_out")
             if saved_out:
-                self._select_out(w["out"], saved_out)
+                if not self._select_out(w["out"], saved_out):
+                    self.log(f"{key}: uložený výstup {saved_out} nie je pripojený — "
+                             f"používam náhradu (uložená voľba zostáva)", "#f5b455")
+                    self._pick_by_name(w["out"], defaults[key]["out"])
             else:
                 self._pick_by_name(w["out"], defaults[key]["out"])
             idx = w["voice"].findData(self.cfg.get(f"{key}_voice", voice))
@@ -502,31 +510,33 @@ class MainWindow(QMainWindow):
                     return
 
     @staticmethod
-    def _select_in(combo: QComboBox, wanted) -> None:
+    def _select_in(combo: QComboBox, wanted) -> bool:
         if not wanted:
-            return
+            return False
         for i in range(combo.count()):
             data = combo.itemData(i)
             if data[0] == "loopback":
                 if (isinstance(wanted, str) and wanted == data[1]) or \
                    (isinstance(wanted, (list, tuple)) and len(wanted) == 1 and wanted[0] == data[1]):
                     combo.setCurrentIndex(i)
-                    return
+                    return True
             else:
                 if isinstance(wanted, (list, tuple)) and len(wanted) == 2:
                     if data[2] == wanted[0] and data[3] == wanted[1]:
                         combo.setCurrentIndex(i)
-                        return
+                        return True
+        return False
 
     @staticmethod
-    def _select_out(combo: QComboBox, wanted) -> None:
+    def _select_out(combo: QComboBox, wanted) -> bool:
         if not wanted or not isinstance(wanted, (list, tuple)) or len(wanted) != 2:
-            return
+            return False
         for i in range(combo.count()):
             data = combo.itemData(i)
             if data[1] == wanted[0] and data[2] == wanted[1]:
                 combo.setCurrentIndex(i)
-                return
+                return True
+        return False
 
     def _apply_all(self, save: bool) -> None:
         for _, key, _, _ in self.CHANNELS:
@@ -534,7 +544,7 @@ class MainWindow(QMainWindow):
         if save:
             save_config(self.cfg)
 
-    def _apply_channel(self, key: str, save: bool = True) -> None:
+    def _apply_channel(self, key: str, save: bool = True, user: bool = False) -> None:
         w = self.ui[key]
         runner = self.runners[key]
         spec = w["in"].currentData()
@@ -553,9 +563,13 @@ class MainWindow(QMainWindow):
         w["state"].setText("● beží" if runner.running else "○ nebeží")
         w["state"].setStyleSheet("color:#7dd3a0; font-weight:bold;"
                                  if runner.running else "color:#f4776b; font-weight:bold;")
-        self.cfg[f"{key}_in"] = spec[1] if spec[0] == "loopback" else [spec[2], spec[3]]
+        # Zariadenie sa ukladá len pri zmene človekom. Inak by sa pri štarte
+        # (keď Bluetooth headset ešte nie je pripojený) uložila náhrada a
+        # pôvodná voľba by sa navždy stratila - presne to sa dialo.
+        if user:
+            self.cfg[f"{key}_in"] = spec[1] if spec[0] == "loopback" else [spec[2], spec[3]]
+            self.cfg[f"{key}_out"] = [out[1], out[2]]
         self.cfg[f"{key}_lang"] = w["lang"].currentData()
-        self.cfg[f"{key}_out"] = [out[1], out[2]]
         self.cfg[f"{key}_voice"] = w["voice"].currentData()
         self.cfg["bypass"] = self.bypass
         if save:
