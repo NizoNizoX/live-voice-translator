@@ -48,6 +48,14 @@ class DialogueContext:
             turns = [(lang, text) for ts, lang, text in self._turns if now - ts <= self.ttl]
         return "\n".join(f"[{lang.upper()}]: {text}" for lang, text in turns)
 
+    def last_text(self, max_chars: int = 120) -> str:
+        """Posledný prepis pre Whisper `prompt` - napovie mená a termíny."""
+        with self._lock:
+            if not self._turns:
+                return ""
+            text = self._turns[-1][2].strip()
+        return text[-max_chars:] if len(text) > max_chars else text
+
     def clear(self) -> None:
         with self._lock:
             self._turns.clear()

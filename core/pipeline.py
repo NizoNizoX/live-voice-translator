@@ -103,7 +103,9 @@ class VoicePipeline:
         emit("stt", "Prepisujem reč (Groq Whisper)…")
         t0 = time.perf_counter()
         try:
-            res.text = self.stt.transcribe(audio, samplerate, language=src_lang)
+            res.text = self.stt.transcribe(
+                audio, samplerate, language=src_lang,
+                prompt_text=context.last_text() if context is not None else "")
         except STTError as exc:
             emit("error", str(exc))
             res.warnings.append(str(exc))
