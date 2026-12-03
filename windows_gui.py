@@ -165,7 +165,11 @@ class ChannelRunner:
         self.listener = listener
         self.thread = threading.Thread(target=self._listen_loop, args=(listener, q, stop_ev),
                                        daemon=True)
-        self.worker = threading.Thread(target=self._work_loop, args=(listener, q, stop_ev),
+        # konfigurácia sa odovzdáva pri štarte: starý worker, ktorý ešte
+        # dobieha (napr. v HTTP volaní po join timeout), inak prehrá do NOVÉHO
+        # zariadenia novým hlasom
+        cfg = (self.src_lang, self.voice, self.out_index, self.echo_risk)
+        self.worker = threading.Thread(target=self._work_loop, args=(listener, q, stop_ev, cfg),
                                        daemon=True)
         self.thread.start()
         self.worker.start()
@@ -212,7 +216,8 @@ class ChannelRunner:
                 pass
 
     def _work_loop(self, listener: Listener, q: queue.Queue,
-                   stop_ev: threading.Event) -> None:
+                   stop_ev: threading.Event, cfg: tuple) -> None:
+        src_lang, voice, out_index, echo_risk = cfg
         # stop_ev je vlastný tomuto spusteniu: self._stop sa pri reštarte
         # prepíše novým (nenastaveným) eventom a staré vlákno by bežalo ďalej
         while not stop_ev.is_set():
@@ -225,12 +230,12 @@ class ChannelRunner:
             if utterance is None:
                 return
             on_play = None
-            if self.echo_risk:
+            if echo_risk:
                 on_play = lambda dur, l=listener: l.mute_for(dur + 0.25)  # noqa: E731
             try:
                 res = self.pipeline.process(
-                    utterance.audio, utterance.samplerate, self.src_lang, self.voice,
-                    self.out_index,
+                    utterance.audio, utterance.samplerate, src_lang, voice,
+                    out_index,
                     emit=lambda stage, text: self.emit(("stage", self.name, stage, text)),
                     on_play=on_play)
             except Exception as exc:
@@ -273,8 +278,11 @@ class ChannelRunner:
                 resampler = StreamingResampler(in_sr, out_sr)
 
             n = max(1, int(in_sr * BLOCK_SEC))
+            # blocksize je v počte vzoriek VÝSTUPU; pri prevzorkovaní je to
+            # iná hodnota než vstupný blok
+            out_n = max(1, int(out_sr * BLOCK_SEC))
             with sd.OutputStream(device=self.out_index, samplerate=out_sr, channels=1,
-                                 dtype="float32", blocksize=n) as out:
+                                 dtype="float32", blocksize=out_n) as out:
                 self.log(f"{self.name}: LEN PRESÚVAM {in_sr} → {out_sr} Hz", "#8ab4f8")
                 while not stop_ev.is_set():
                     block = read(n)
@@ -287,7 +295,11 @@ class ChannelRunner:
                             continue
                     try:
                         out.write(np.ascontiguousarray(block.reshape(-1, 1), dtype=np.float32))
-                    except Exception:
+                    except Exception as exc:
+                        # odpojené slúchadlá počas behu: kanál zomrel, GUI to musí
+                        # vedieť - inak svieti zelené "beží" a zvuk nikde
+                        self.log(f"{self.name}: výstup zlyhal — {exc}", "#f4776b")
+                        self.emit(("dead", self.name, str(exc)))
                         break
         except Exception as exc:
             self.log(f"{self.name}: presun zlyhal — {exc}", "#f4776b")
@@ -410,10 +422,12 @@ class MainWindow(QMainWindow):
                                    log=lambda text, color: self.sig_log.emit(text, color))
             self.runners[key] = runner
 
-            for widget in (in_combo, lang_combo, out_combo, voice_combo):
-                # user=True: zmenu spravil človek, takže sa má uložiť aj zariadenie
+            # zariadenie sa ukladá len pri zmene comba zariadenia; zmena jazyka
+            # alebo hlasu nesmie prepísať uložený (napr. práve odpojený) mikrofón
+            for kind, widget in (("dev", in_combo), ("cfg", lang_combo),
+                                 ("dev", out_combo), ("cfg", voice_combo)):
                 widget.currentIndexChanged.connect(
-                    lambda _=0, k=key: self._apply_channel(k, user=True))
+                    lambda _=0, k=key, kd=kind: self._apply_channel(k, user_dev=(kd == "dev")))
 
         self.mode_btn = QPushButton()
         self.mode_btn.setMinimumHeight(48)
@@ -544,7 +558,7 @@ class MainWindow(QMainWindow):
         if save:
             save_config(self.cfg)
 
-    def _apply_channel(self, key: str, save: bool = True, user: bool = False) -> None:
+    def _apply_channel(self, key: str, save: bool = True, user_dev: bool = False) -> None:
         w = self.ui[key]
         runner = self.runners[key]
         spec = w["in"].currentData()
@@ -566,7 +580,7 @@ class MainWindow(QMainWindow):
         # Zariadenie sa ukladá len pri zmene človekom. Inak by sa pri štarte
         # (keď Bluetooth headset ešte nie je pripojený) uložila náhrada a
         # pôvodná voľba by sa navždy stratila - presne to sa dialo.
-        if user:
+        if user_dev:
             self.cfg[f"{key}_in"] = spec[1] if spec[0] == "loopback" else [spec[2], spec[3]]
             self.cfg[f"{key}_out"] = [out[1], out[2]]
         self.cfg[f"{key}_lang"] = w["lang"].currentData()
@@ -620,10 +634,15 @@ class MainWindow(QMainWindow):
         meter = "▮" * bars + "·" * (8 - bars)
         word = {"idle": "ticho", "speech": "reč", "paused": "čaká"}.get(state, state)
         label = self.ui[key]["state"]
-        if state in ("speech", "paused"):
-            label.setText(f"● {word} {meter}")
-            label.setStyleSheet("color:#7dd3a0; font-weight:bold;" if state == "speech"
-                                else "color:#f5b455; font-weight:bold;")
+        label.setText(f"● {word} {meter}")
+        if state == "speech":
+            label.setStyleSheet("color:#7dd3a0; font-weight:bold;")
+        elif state == "paused":
+            label.setStyleSheet("color:#f5b455; font-weight:bold;")
+        else:
+            # po skončení vety musí indikátor zhasnúť, inak na obrazovke
+            # zostane visieť "● reč" po celé ticho
+            label.setStyleSheet("color:#8b94a7; font-weight:bold;")
 
     def log(self, text: str, color: str = "#e6e8ee") -> None:
         stamp = time.strftime("%H:%M:%S")
