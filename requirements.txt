@@ -1,6 +1,7 @@
+PyQt6>=6.4.0
 sounddevice>=0.4.6
 numpy>=1.24.0
-requests>=2.31.0
-PyQt6>=6.4.0
-pyyaml>=6.0
+soundfile>=0.12.1
 edge-tts>=6.1.9
+requests>=2.31.0
+keyboard>=0.13.5

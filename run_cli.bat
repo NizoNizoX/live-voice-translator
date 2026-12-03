@@ -1,4 +1,7 @@
 @echo off
-cd /d C:\Users\nizo\live-voice-translator
-"C:\Program Files\WindowsApps\NousResearchInc.HermesAgent_2026.7946.591.0_x64__sznbd6dv1j3v4\app\resources\agent-payload\tools\python-3.14.9+20261021-win32-x64\python.exe" cli_translator.py
+rem CLI verzia: run_cli.bat --list
+cd /d "%~dp0"
+set "PY=runtime\python.exe"
+if not exist "%PY%" set "PY=python"
+"%PY%" cli_translator.py %*
 pause

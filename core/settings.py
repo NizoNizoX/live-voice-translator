@@ -1,0 +1,100 @@
+"""Základné nastavenia a klúče pre Live Voice Translator.
+
+Kľúče sa berú z prostredia; ak chýbajú, načítajú sa z .env v koreni projektu
+(súbor nie je v gite). Nič sa nevypisuje - ani do logu.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = PROJECT_ROOT / ".env"
+CONFIG_JSON = PROJECT_ROOT / "translator_config.json"
+
+#: jazyk -> názov pre prompt a pre Whisper
+LANGS = {
+    "sk": "Slovak",
+    "en": "English",
+    "de": "German",
+    "cs": "Czech",
+}
+
+#: hlasy Edge TTS zoradené po jazykoch; prvý v každom jazyku je default
+VOICES = {
+    "sk": [
+        ("sk-SK-LukasNeural", "Lukáš (mužský)"),
+        ("sk-SK-ViktoriaNeural", "Viktória (ženský)"),
+    ],
+    "en": [
+        ("en-US-AriaNeural", "Aria (ženský, US)"),
+        ("en-US-AndrewNeural", "Andrew (mužský, US)"),
+        ("en-GB-SoniaNeural", "Sonia (ženský, UK)"),
+        ("en-GB-RyanNeural", "Ryan (mužský, UK)"),
+    ],
+    "de": [
+        ("de-DE-KatjaNeural", "Katja (ženský)"),
+        ("de-DE-ConradNeural", "Conrad (mužský)"),
+    ],
+    "cs": [
+        ("cs-CZ-VlastaNeural", "Vlasta (ženský)"),
+        ("cs-CZ-AntoninNeural", "Antonín (mužský)"),
+    ],
+}
+
+DEFAULT_CONFIG = {
+    "input_name": "",
+    "input_hostapi": "",
+    "output_name": "",
+    "output_hostapi": "",
+    "src_lang": "sk",
+    "tgt_voice": "en-US-AriaNeural",
+    "bypass": False,
+    "global_hotkey": False,
+    "sample_rate": 16000,
+}
+
+
+def load_env() -> None:
+    """Načíta .env do os.environ; existujúce premenné neprepisuje."""
+    if not ENV_PATH.exists():
+        return
+    for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def api_key(name: str) -> str:
+    load_env()
+    return os.environ.get(name, "").strip()
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_JSON.exists():
+        try:
+            data = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_JSON.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def voice_lang(voice: str) -> str:
+    """Jazyk cieľového hlasu z jeho názvu (sk-SK-LukasNeural -> sk)."""
+    return voice.split("-", 1)[0].lower() if "-" in voice else "en"

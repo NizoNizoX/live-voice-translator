@@ -1,0 +1,92 @@
+"""Syntéza hlasu cez Edge TTS a prehratie na zvolené výstupné zariadenie.
+
+Edge TTS vracia MP3 24 kHz; WASAPI v zdieľanom režime neprevzorkováva, preto
+sa pred prehratím zisťujú podporované parametre zariadenia a vzorky sa
+prevzorkujú na jeho natívnu frekvenciu. Inak `Invalid sample rate`.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+
+import edge_tts
+import numpy as np
+import sounddevice as sd
+import soundfile as sf
+
+from .dsp import resample_fft
+
+
+class TTSError(RuntimeError):
+    pass
+
+
+async def _collect(text: str, voice: str, rate: str, volume: str) -> bytes:
+    communicate = edge_tts.Communicate(text, voice, rate=rate, volume=volume)
+    chunks: list[bytes] = []
+    async for chunk in communicate.stream():
+        if chunk.get("type") == "audio" and chunk.get("data"):
+            chunks.append(chunk["data"])
+    return b"".join(chunks)
+
+
+def synthesize(text: str, voice: str, rate: str = "+0%", volume: str = "+0%") -> bytes:
+    """Text -> MP3 bajty (bez dočasných súborov)."""
+    text = (text or "").strip()
+    if not text:
+        raise TTSError("Nie je čo syntetizovať (prázdny text).")
+    try:
+        audio = asyncio.run(_collect(text, voice, rate, volume))
+    except Exception as exc:  # edge-tts hádže rôzne výnimky (sieť, NoAudioReceived)
+        raise TTSError(f"TTS zlyhalo: {exc}") from exc
+    if not audio:
+        raise TTSError("TTS nevrátilo žiadne audio.")
+    return audio
+
+
+def decode(mp3: bytes) -> tuple[np.ndarray, int]:
+    data, sr = sf.read(io.BytesIO(mp3), dtype="float32", always_2d=True)
+    mono = data.mean(axis=1)
+    return mono.astype(np.float32), int(sr)
+
+
+def _fit_rate(samples: np.ndarray, samplerate: int, device: int | None) -> tuple[np.ndarray, int]:
+    """Vráti vzorky a frekvenciu, ktorú zariadenie naozaj prijme."""
+    try:
+        sd.check_output_settings(device=device, samplerate=samplerate,
+                                 channels=1, dtype="float32")
+        return samples, samplerate
+    except Exception:
+        pass
+    if device is None:
+        return samples, samplerate
+    try:
+        native = int(sd.query_devices(device)["default_samplerate"])
+    except Exception:
+        return samples, samplerate
+    if native == samplerate or native <= 0:
+        return samples, samplerate
+    return resample_fft(samples, samplerate, native), native
+
+
+def play(data: np.ndarray, samplerate: int, device: int | None, gain: float = 1.0) -> float:
+    """Prehratie na konkrétne zariadenie; vráti trvanie v sekundách."""
+    samples = np.asarray(data, dtype=np.float32).reshape(-1)
+    if gain != 1.0:
+        samples = np.clip(samples * float(gain), -1.0, 1.0)
+    samples, samplerate = _fit_rate(samples, samplerate, device)
+    try:
+        sd.play(samples, samplerate=samplerate, device=device)
+        sd.wait()
+    except Exception as exc:
+        raise TTSError(f"Prehratie na zariadenie {device} zlyhalo: {exc}") from exc
+    return len(samples) / float(samplerate) if samplerate else 0.0
+
+
+def speak(text: str, voice: str, device: int | None, gain: float = 1.0,
+          rate: str = "+0%") -> tuple[np.ndarray, int]:
+    """Syntéza + prehratie; vráti (vzorky, frekvenciu) pre prípadné ďalšie použitie."""
+    mp3 = synthesize(text, voice, rate=rate)
+    samples, sr = decode(mp3)
+    play(samples, sr, device, gain=gain)
+    return samples, sr
