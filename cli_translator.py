@@ -1,277 +1,186 @@
+"""Live Voice Translator - CLI verzia (rovnaké jadro ako GUI).
+
+Drž Space = nahrávaj, pusti = prelož a prehraj. Bez knižnice `keyboard`
+použi --seconds N: stlač Enter a nahrá sa pevná dĺžka.
+
+    runtime\\python.exe cli_translator.py --list
+    runtime\\python.exe cli_translator.py --sec 4 --src sk --voice en-US-AriaNeural
+    runtime\\python.exe cli_translator.py --mic "Headset" --out "Headphones"
+"""
+from __future__ import annotations
+
+import argparse
 import sys
-import os
-import subprocess
-
-# 1. Clean up sys.path to exclude any Hermes Program Files paths
-sys.path = [p for p in sys.path if "WindowsApps" not in p and "HermesAgent" not in p]
-
-import json
-import time
-import queue
 import threading
-import sounddevice as sd
-import keyboard
-import requests
-import tempfile
-import asyncio
-import edge_tts
+import time
+from pathlib import Path
 
-# 2. Auto-load .env file from project root
-env_path = os.path.join(os.path.dirname(__file__), ".env")
-if os.path.exists(env_path):
-    with open(env_path, "r", encoding="utf-8") as f:
-        for line in f:
-            if "=" in line and not line.startswith("#"):
-                k, v = line.strip().split("=", 1)
-                os.environ[k.strip()] = v.strip()
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
 
-SAMPLE_RATE = 16000
-channels = 1
-audio_queue = queue.Queue()
-is_recording = False
-recording_chunks = []
+import numpy as np                        # noqa: E402
 
-def list_devices():
-    print("\n--- DOSTUPNÉ AUDIO ZARIADENIA ---")
-    devices = sd.query_devices()
-    for i, dev in enumerate(devices):
-        in_ch = dev['max_input_channels']
-        out_ch = dev['max_output_channels']
-        if in_ch > 0 or out_ch > 0:
-            print(f"[{i}] {dev['name']} (In: {in_ch}, Out: {out_ch})")
-    print("---------------------------------\n")
+from core import devices as dev_mod       # noqa: E402
+from core.pipeline import VoicePipeline   # noqa: E402
+from core.settings import VOICES, load_config, load_env, save_config   # noqa: E402
 
-def audio_callback(indata, frames, time_info, status):
-    if status:
-        pass
-    if is_recording:
-        audio_queue.put(bytes(indata))
+try:
+    import keyboard
+except Exception:  # pragma: no cover
+    keyboard = None
 
-def translate_text(text: str) -> str:
-    api_key = os.getenv("DEEPSEEK_API_KEY")
-    if not api_key:
-        return "[CHYBA: Chýba DEEPSEEK_API_KEY v prostredí]"
-    
-    url = "https://api.deepseek.com/v1/chat/completions"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}"
-    }
-    payload = {
-        "model": "deepseek-chat",
-        "messages": [
-            {"role": "system", "content": "Translate the following Slovak text to English. Provide ONLY the translation."},
-            {"role": "user", "content": text}
-        ],
-        "temperature": 0.3
-    }
-    try:
-        res = requests.post(url, headers=headers, json=payload, timeout=5)
-        if res.status_code == 200:
-            return res.json()["choices"][0]["message"]["content"].strip()
-        else:
-            return f"[CHYBA API: {res.status_code} - {res.text}]"
-    except Exception as e:
-        return f"[VYNIMKA API: {e}]"
 
-def transcribe_audio(audio_bytes: bytes) -> str:
-    api_key = os.getenv("GROQ_API_KEY")
-    if not api_key:
-        return "[CHYBA: Chýba GROQ_API_KEY v prostredí]"
-    
-    url = "https://api.groq.com/openai/v1/audio/transcriptions"
-    headers = {
-        "Authorization": f"Bearer {api_key}"
-    }
-    
-    temp_wav = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-    temp_wav.close()
-    
-    try:
-        import wave
-        import struct
-        with wave.open(temp_wav.name, 'wb') as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(SAMPLE_RATE)
-            
-            num_samples = len(audio_bytes) // 4
-            int16_data = bytearray()
-            for i in range(num_samples):
-                val = struct.unpack_from('f', audio_bytes, i * 4)[0]
-                val = max(-1.0, min(1.0, val))
-                int_val = int(val * 32767)
-                int16_data.extend(struct.pack('h', int_val))
-                
-            wf.writeframes(int16_data)
-            
-        with open(temp_wav.name, 'rb') as f:
-            files = {"file": ("audio.wav", f, "audio/wav")}
-            data = {
-                "model": "whisper-large-v3-turbo",
-                "language": "sk",
-                "response_format": "text"
-            }
-            res = requests.post(url, headers=headers, files=files, data=data, timeout=10)
-            if res.status_code == 200:
-                return res.text.strip()
-            else:
-                return f"[CHYBA GROQ STT: {res.status_code} - {res.text}]"
-    except Exception as e:
-        return f"[VYNIMKA STT: {e}]"
-    finally:
-        if os.path.exists(temp_wav.name):
-            try:
-                os.remove(temp_wav.name)
-            except:
-                pass
+def print_devices() -> None:
+    print("\n--- VSTUPY ---")
+    for d in dev_mod.inputs():
+        print(f"  {d.index:>3}  {d.label()}")
+    print("--- VÝSTUPY ---")
+    for d in dev_mod.outputs():
+        print(f"  {d.index:>3}  {d.label()}")
+    print()
 
-async def generate_tts(text: str, output_path: str, voice: str = "en-US-GuyNeural"):
-    communicate = edge_tts.Communicate(text, voice)
-    await communicate.save(output_path)
 
-def play_audio_file(file_path: str, out_idx: int):
-    print(f"[INFO] Prehrávam audio cez výstupné zariadenie ID {out_idx}...")
-    try:
-        ps_command = "Add-Type -AssemblyName presentationCore; $mediaPlayer = New-Object system.windows.media.mediaplayer; $mediaPlayer.open('" + file_path + "'); $mediaPlayer.Play(); Start-Sleep -Seconds 4"
-        subprocess.run(["powershell", "-Command", ps_command], capture_output=True)
-        print("[INFO] Prehrávanie dokončené.")
-    except Exception as e:
-        print(f"[CHYBA PREHRÁVANIA] {e}]")
+def find_device(kind: str, needle: str):
+    pool = dev_mod.inputs() if kind == "input" else dev_mod.outputs()
+    needle = (needle or "").lower()
+    for d in pool:
+        if needle and needle in d.name.lower():
+            return d
+    return dev_mod.pick(pool, "")
 
-def process_recorded_audio(chunks_list, mic_idx, out_idx, selected_voice):
-    if not chunks_list:
-        print("[INFO] Žiadne audio dáta.")
-        return
-    
-    audio_bytes = b"".join(chunks_list)
-    total_bytes = len(audio_bytes)
-    duration = total_bytes / (SAMPLE_RATE * 4)
-    print(f"\n[INFO] Zaznamenané {duration:.2f} sekúnd zvuku. Transkribujem cez Groq Whisper...")
 
-    sk_text = transcribe_audio(audio_bytes)
-    print(f"[SK]: {sk_text}")
-    
-    if not sk_text or "CHYBA" in sk_text or len(sk_text) < 2:
-        print("[INFO] Žiadny zmysluplný text nebol rozpoznaný.")
-        return
+def main() -> int:
+    cfg = load_config()
+    ap = argparse.ArgumentParser(description="Live Voice Translator (CLI)")
+    ap.add_argument("--list", action="store_true", help="vypíš zariadenia a skonči")
+    ap.add_argument("--mic", default=cfg.get("input_name", ""), help="časť názvu vstupu")
+    ap.add_argument("--out", default=cfg.get("output_name", ""), help="časť názvu výstupu")
+    ap.add_argument("--src", default=cfg.get("src_lang", "sk"), choices=list(VOICES))
+    ap.add_argument("--voice", default=cfg.get("tgt_voice", "en-US-AriaNeural"))
+    ap.add_argument("--bypass", action="store_true", help="len prehrať pôvodný zvuk")
+    ap.add_argument("--sec", type=float, default=0.0,
+                    help="namiesto PTT nahrávaj pevný počet sekúnd po Enteri")
+    ap.add_argument("--once", action="store_true", help="jedno kolo a koniec")
+    args = ap.parse_args()
 
-    print("[INFO] Prekladám cez DeepSeek API...")
-    translation = translate_text(sk_text)
-    print(f"[EN]: {translation}")
-    
-    print("[INFO] Generujem hlas (Edge TTS)...")
-    temp_mp3 = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-    temp_mp3.close()
-    
-    try:
-        asyncio.run(generate_tts(translation, temp_mp3.name, selected_voice))
-        play_audio_file(temp_mp3.name, out_idx)
-    finally:
-        if os.path.exists(temp_mp3.name):
-            try:
-                os.remove(temp_mp3.name)
-            except:
-                pass
-    print("[INFO] Pripravené na ďalší vstup.\n")
+    load_env()
+    if args.list:
+        print_devices()
+        return 0
 
-def main():
-    print("=== LIVE VOICE TRANSLATOR (CLI PTT + GROQ STT + DEEPSEEK + TTS) ===")
-    list_files = True
-    list_devices()
+    mic = find_device("input", args.mic)
+    out = find_device("output", args.out)
+    if mic is None or out is None:
+        print("Nenašiel som zariadenia. Spusti s --list.")
+        return 2
+    print(f"vstup : {mic.label()}\nvýstup: {out.label()}\nhlas  : {args.voice} ({args.src} → {args.voice[:2]})")
 
-    SETTINGS_FILE = "device_settings.json"
-    saved_mic, saved_out = 7, 4
-    if os.path.exists(SETTINGS_FILE):
+    cfg.update({"input_name": mic.name, "input_hostapi": mic.hostapi,
+                "output_name": out.name, "output_hostapi": out.hostapi,
+                "src_lang": args.src, "tgt_voice": args.voice,
+                "bypass": bool(args.bypass)})
+    save_config(cfg)
+
+    pipeline = VoicePipeline()
+    samplerate = 16000
+    for sr in (16000, mic.default_sr):
         try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                saved_mic = data.get("mic_idx", 7)
-                saved_out = data.get("out_idx", 4)
-                saved_voice = data.get("voice", "en-US-GuyNeural")
-                saved_out = data.get("out_idx", 4)
-        except:
-            pass
+            import sounddevice as sd
+            sd.check_input_settings(device=mic.index, samplerate=sr, channels=1, dtype="float32")
+            samplerate = sr
+            break
+        except Exception:
+            continue
 
-    voices = {
-        "1": ("en-US-GuyNeural", "Mužský (Guy - prirodzený)"),
-        "2": ("en-US-ChristopherNeural", "Mužský (Christopher - hlboký/profesionálny)"),
-        "3": ("en-US-AriaNeural", "Ženský (Aria - prirodzený)"),
-        "4": ("en-US-JennyNeural", "Ženský (Jenny - teplý)")
-    }
-    
-    # Find default choice number based on saved voice
-    default_choice_key = "1"
-    saved_voice = "en-US-GuyNeural"
-    if os.path.exists(SETTINGS_FILE):
-        try:
-            with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                saved_voice = data.get("voice", "en-US-GuyNeural")
-                for k, v in voices.items():
-                    if v[0] == saved_voice:
-                        default_choice_key = k
-        except:
-            pass
+    def emit(stage: str, text: str) -> None:
+        print(f"  [{stage}] {text}")
 
-    print("
-Dostupné hlasy pre anglický výstup:")
-    for k, v in voices.items():
-        print(f"[{k}] {v[1]}")
-    
-    voice_input = input(f"Vyber hlas (1-4) [{default_choice_key} - {saved_voice}]: ").strip()
-    if voice_input in voices:
-        selected_voice = voices[voice_input][0]
-    else:
-        selected_voice = saved_voice
+    def run(audio: np.ndarray, sr: int) -> None:
+        res = pipeline.process(audio, sr, args.src, args.voice, out.index,
+                               bypass=args.bypass, emit=emit)
+        if res.warnings and not res.translation:
+            print(f"  ! {'; '.join(res.warnings)}")
+        print(f"  → STT {res.t_stt:.2f}s · MT {res.t_mt:.2f}s · TTS {res.t_tts:.2f}s\n")
 
+    # ---- režim s pevnou dĺžkou (bez globálnej skratky)
+    if args.sec > 0:
+        import sounddevice as sd
+        print(f"Enter = nahrať {args.sec:.0f} s (Ctrl+C koniec)")
+        while True:
+            try:
+                input()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            frames: list[np.ndarray] = []
+            try:
+                with sd.InputStream(device=mic.index, channels=1, samplerate=samplerate,
+                                    dtype="float32",
+                                    callback=lambda i, f, t, s: frames.append(i.copy())):
+                    time.sleep(args.sec)
+            except Exception as exc:
+                print("  mikrofón zlyhal:", exc)
+                continue
+            audio = np.concatenate(frames).reshape(-1) if frames else np.zeros(0, np.float32)
+            print(f"  nahraté {len(audio) / samplerate:.2f} s")
+            run(audio, samplerate)
+            if args.once:
+                return 0
+
+    # ---- PTT režim
+    if keyboard is None:
+        print("Chýba knižnica 'keyboard' – použi --sec N.")
+        return 2
+
+    import sounddevice as sd
+    state = {"rec": False}
+    frames: list[np.ndarray] = []
+    lock = threading.Lock()
+    stop_all = threading.Event()
+
+    def callback(indata, n, t, status):
+        if state["rec"]:
+            with lock:
+                frames.append(indata.copy())
+
+    stream = sd.InputStream(device=mic.index, channels=1, samplerate=samplerate,
+                            dtype="float32", callback=callback)
+    stream.start()
+    print("Drž SPACE a hovor; pusti Space = preklad. ESC = koniec.\n")
+
+    def on_press(_e):
+        if state["rec"]:
+            return
+        with lock:
+            frames.clear()
+        state["rec"] = True
+        print("● nahrávam…", end="", flush=True)
+
+    def on_release(_e):
+        if not state["rec"]:
+            return
+        state["rec"] = False
+        with lock:
+            captured = list(frames)
+        print("\r⏳ spracúvam…                      ")
+        audio = np.concatenate(captured).reshape(-1) if captured else np.zeros(0, np.float32)
+        run(audio, samplerate)
+
+    keyboard.on_press_key("space", on_press, suppress=False)
+    keyboard.on_release_key("space", on_release)
     try:
-        mic_input = input(f"Zadaj číslo mikrofónu (vstup) [{saved_mic}]: ").strip()
-        mic_idx = int(mic_input) if mic_input else saved_mic
-
-        out_input = input(f"Zadaj číslo reproduktora/slúchadiel (výstup) [{saved_out}]: ").strip()
-        out_idx = int(out_input) if out_input else saved_out
-        
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump({"mic_idx": mic_idx, "out_idx": out_idx, "voice": selected_voice}, f)
-    except ValueError:
-        print("Neplatný vstup, končím.")
-        return
-
-    print(f"\n[INFO] Nastavené: Mic ID {mic_idx}, Out ID {out_idx}")
-    print("[INFO] Aplikácia beží. DRŽ [SPACEBAR] pre nahrávanie, PUSTI pre preklad.")
-    print("[INFO] Pre ukončenie stlač [ESC].\n")
-
-    global is_recording, recording_chunks
-
-    def on_press(e):
-        global is_recording, recording_chunks
-        if not is_recording:
-            is_recording = True
-            recording_chunks = []
-            print("\r[🔴 NAHRÁVAM... Hovorte po slovensky]", end="", flush=True)
-
-    def on_release(e):
-        global is_recording, recording_chunks
-        if is_recording:
-            is_recording = False
-            print("\r[⏳ SPRACOVÁVAM...]                      ")
-            threading.Thread(target=process_recorded_audio, args=(list(recording_chunks), mic_idx, out_idx, selected_voice)).start()
-
-    keyboard.on_press_key('space', on_press, suppress=False)
-    keyboard.on_release_key('space', on_release)
-
-    try:
-        with sd.InputStream(device=mic_idx, channels=channels, samplerate=SAMPLE_RATE, dtype='float32', callback=audio_callback):
-            while True:
-                while not audio_queue.empty():
-                    recording_chunks.append(audio_queue.get_nowait())
-                time.sleep(0.01)
-                if keyboard.is_pressed('esc'):
-                    break
+        while not stop_all.is_set():
+            if keyboard.is_pressed("esc"):
+                break
+            time.sleep(0.05)
     except KeyboardInterrupt:
         pass
-    print("\n[INFO] Aplikácia ukončená.")
+    finally:
+        keyboard.unhook_all()
+        stream.stop()
+        stream.close()
+    print("koniec.")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

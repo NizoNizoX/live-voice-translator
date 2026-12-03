@@ -1,7 +1,21 @@
 __pycache__/
 *.py[cod]
 *$py.class
-.env
-venv/
 .idea/
 .vscode/
+
+# kľúče a lokálne nastavenia - nikdy do gitu
+.env
+translator_config.json
+device_settings.json
+
+# výstupy testov
+gui_smoke*.png
+*.wav
+*.mp3
+
+# priložené Pythony (veľké, nie sú zdrojový kód)
+lib/
+runtime/
+myenv/
+venv/

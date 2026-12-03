@@ -1,55 +1,128 @@
+"""Reťazec PTT -> STT -> preklad -> TTS -> výstup.
+
+Trieda je synchrónna a beží v pracovnom vlákne; o vlákna a signály sa stará
+volajúci (GUI alebo CLI). Každý krok hlási priebeh cez `emit(stage, text)`.
+"""
+from __future__ import annotations
+
 import time
-import logging
-import threading
-import queue
+from dataclasses import dataclass, field
+from typing import Callable
 
-class TranslationPipeline:
-    def __init__(self, audio_manager, translator, tts_engine, ui_callback):
-        self.audio = audio_manager
-        self.translator = translator
-        self.tts = tts_engine
-        self.ui_callback = ui_callback
-        
-        self.bypass = False
-        self.ptt_active = False # For Push-to-Talk mode
-        self.mode = "auto"      # "auto" or "ptt"
-        self.is_running = False
+import numpy as np
 
-    def set_bypass(self, state: bool):
-        self.bypass = state
-        logging.info(f"Bypass mode: {'ON' if self.bypass else 'OFF'}")
+from . import dsp
+from . import tts as tts_mod
+from .settings import voice_lang
+from .stt import STTError, GroqSTT
+from .translate import DeepSeekTranslator, TranslateError
+from .tts import TTSError
 
-    def set_ptt(self, active: bool):
-        self.ptt_active = active
-        logging.info(f"PTT Active: {self.ptt_active}")
+Emit = Callable[[str, str], None]
 
-    def start(self):
-        self.is_running = True
-        self.thread = threading.Thread(target=self._run_loop, daemon=True)
-        self.thread.start()
-        logging.info("Pipeline thread started.")
 
-    def stop(self):
-        self.is_running = False
-        logging.info("Pipeline thread stopped.")
+@dataclass
+class Result:
+    text: str = ""
+    translation: str = ""
+    duration: float = 0.0
+    t_stt: float = 0.0
+    t_mt: float = 0.0
+    t_tts: float = 0.0
+    t_play: float = 0.0
+    bypassed: bool = False
+    warnings: list[str] = field(default_factory=list)
 
-    def _run_loop(self):
-        while self.is_running:
-            try:
-                # Get raw audio chunk from microphone queue
-                raw_audio = self.audio.input_queue.get(timeout=0.1)
+    @property
+    def total(self) -> float:
+        return self.t_stt + self.t_mt + self.t_tts
 
-                if self.bypass:
-                    # Direct passthrough
-                    self.audio.output_queue.put(raw_audio)
-                    continue
 
-                if self.mode == "ptt" and not self.ptt_active:
-                    # If in PTT mode and button is not pressed, discard or mute
-                    continue
+def _noop(stage: str, text: str) -> None:
+    return None
 
-                # NOTE: In a full implementation, audio chunks are accumulated 
-                # until VAD or PTT release triggers STT. Here is the pipeline stub:
-                
-            except queue.Empty:
-                continue
+
+class VoicePipeline:
+    #: pod týmto trvaním nahrávky sa nič nespracúva (klik namiesto reči)
+    MIN_SECONDS = 0.25
+    #: pod týmto peakom je nahrávka ticho
+    SILENCE_PEAK = 0.0015
+
+    def __init__(self, stt: GroqSTT | None = None, translator: DeepSeekTranslator | None = None,
+                 min_seconds: float | None = None):
+        self.stt = stt or GroqSTT()
+        self.translator = translator or DeepSeekTranslator()
+        if min_seconds is not None:
+            self.MIN_SECONDS = float(min_seconds)
+
+    def process(self, audio: np.ndarray, samplerate: int, src_lang: str, voice: str,
+                out_device: int | None, bypass: bool = False, emit: Emit | None = None,
+                gain: float = 1.0, play_audio: bool = True) -> Result:
+        emit = emit or _noop
+        audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+        res = Result()
+        res.duration = len(audio) / float(samplerate) if samplerate else 0.0
+
+        if res.duration < self.MIN_SECONDS:
+            res.warnings.append(f"Nahrávka je príliš krátka ({res.duration:.2f} s).")
+            emit("warn", res.warnings[-1])
+            return res
+        if dsp.peak(audio) < self.SILENCE_PEAK:
+            res.warnings.append("Nahrávka je ticho (skontroluj mikrofón a úroveň vstupu).")
+            emit("warn", res.warnings[-1])
+            return res
+
+        if bypass:
+            emit("play", "Bypass: prehrávam pôvodný zvuk bez prekladu")
+            t0 = time.perf_counter()
+            res.t_play = tts_mod.play(audio, samplerate, out_device, gain=gain)
+            res.bypassed = True
+            emit("done", f"Bypass hotový ({time.perf_counter() - t0:.2f} s)")
+            return res
+
+        emit("stt", "Prepisujem reč (Groq Whisper)…")
+        t0 = time.perf_counter()
+        try:
+            res.text = self.stt.transcribe(audio, samplerate, language=src_lang)
+        except STTError as exc:
+            emit("error", str(exc))
+            res.warnings.append(str(exc))
+            return res
+        res.t_stt = time.perf_counter() - t0
+        if not res.text or len(res.text.strip()) < 2:
+            res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
+            emit("warn", res.warnings[-1])
+            return res
+        emit("stt", f"[{src_lang.upper()}] {res.text}")
+
+        tgt = voice_lang(voice)
+        emit("mt", f"Prekladám {src_lang} → {tgt}…")
+        t0 = time.perf_counter()
+        try:
+            res.translation = self.translator.translate(res.text, src_lang, tgt)
+        except TranslateError as exc:
+            emit("error", str(exc))
+            res.warnings.append(str(exc))
+            return res
+        res.t_mt = time.perf_counter() - t0
+        if not res.translation:
+            res.warnings.append("Preklad je prázdny.")
+            emit("warn", res.warnings[-1])
+            return res
+        emit("mt", f"[{tgt.upper()}] {res.translation}")
+
+        emit("tts", f"Syntetizujem hlas {voice}…")
+        t0 = time.perf_counter()
+        try:
+            if play_audio:
+                samples, sr = tts_mod.speak(res.translation, voice, out_device, gain=gain)
+            else:
+                samples, sr = tts_mod.decode(tts_mod.synthesize(res.translation, voice))
+        except TTSError as exc:
+            emit("error", str(exc))
+            res.warnings.append(str(exc))
+            return res
+        res.t_tts = time.perf_counter() - t0
+        res.t_play = len(samples) / float(sr) if sr else 0.0
+        emit("done", f"Prehrané na výstup {out_device} ({res.t_play:.1f} s zvuku)")
+        return res
