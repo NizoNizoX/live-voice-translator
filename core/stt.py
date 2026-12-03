@@ -71,7 +71,7 @@ class TokenBucket:
             self.per_minute = max(1, int(per_minute))
             self._times = []
 
-    def acquire(self, timeout: float = 15.0) -> bool:
+    def acquire(self, timeout: float = 25.0) -> bool:
         deadline = time.monotonic() + timeout
         while True:
             with self._lock:
@@ -81,6 +81,8 @@ class TokenBucket:
                     self._times.append(now)
                     return True
                 wait = 60.0 - (now - self._times[0])
+            # ak by cakanie presiahlo deadline, je lepsie sa vzdat hned
+            # (volajuci prepne na lokalny model); inak sa skratka dockaj
             if time.monotonic() + wait > deadline:
                 return False
             time.sleep(max(0.05, min(1.0, wait)))
@@ -167,6 +169,8 @@ class LocalSTT:
 
     _model = None
     _lock = threading.Lock()
+    #: ctranslate2 nie je bezpečné volať z dvoch vlákien naraz
+    _transcribe_lock = threading.Lock()
 
     def __init__(self, size: str = "small", threads: int = 4) -> None:
         self.size = size
@@ -186,9 +190,10 @@ class LocalSTT:
                                           samplerate, SAMPLE_RATE))
         if samples.size < SAMPLE_RATE * 0.2:
             return ""
-        segments, _ = model.transcribe(
-            samples, language=language if language in SUPPORTED_LANGS else None,
-            beam_size=1, vad_filter=True, condition_on_previous_text=False)
+        with LocalSTT._transcribe_lock:
+            segments, _ = model.transcribe(
+                samples, language=language if language in SUPPORTED_LANGS else None,
+                beam_size=1, vad_filter=True, condition_on_previous_text=False)
         return " ".join(seg.text.strip() for seg in segments).strip()
 
 

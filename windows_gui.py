@@ -14,6 +14,7 @@ Loopback (WASAPI) číta to, čo zariadenie prehráva - netreba druhý virtuáln
 from __future__ import annotations
 
 import queue
+import re
 import sys
 import threading
 import time
@@ -32,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import devices as dev_mod                     # noqa: E402
 from core import loopback as lb_mod                     # noqa: E402
-from core.dsp import resample_fft                       # noqa: E402
+from core.dsp import StreamingResampler, resample_fft                       # noqa: E402
 from core.listen import Listener                        # noqa: E402
 from core.pipeline import Result, VoicePipeline          # noqa: E402
 from core.settings import (                             # noqa: E402
@@ -71,7 +72,13 @@ def output_items() -> list[tuple[str, tuple]]:
 
 # -------------------------------------------------------------------- kanál
 class ChannelRunner:
-    """Jeden kanál: buď prekladá, alebo len presúva zvuk (bypass)."""
+    """Jeden kanál: buď prekladá, alebo len presúva zvuk (bypass).
+
+    Vlákna dostávajú frontu a listener ako argumenty, nie cez `self`.
+    Pri reštarte kanála (zmena comba, prepnutie bypass) by starý worker inak
+    siahol na novú frontu a spracoval tie isté výpovede dvakrát - dva hlasy
+    naraz a dvojitá spotreba API.
+    """
 
     def __init__(self, name: str, pipeline: VoicePipeline, emit, log) -> None:
         self.name = name
@@ -93,6 +100,28 @@ class ChannelRunner:
         self._stop = threading.Event()
 
     # --- nastavenie
+    @staticmethod
+    def _norm_device(name: str) -> str:
+        name = (name or "").lower()
+        name = name.replace("[loopback]", " ")
+        name = re.sub(r"[^a-z0-9áäčďéíĺľňóôŕšťúýž ]+", " ", name)
+        return re.sub(r"\s+", " ", name).strip()
+
+    @classmethod
+    def _same_device(cls, a: str, b: str) -> bool:
+        """Rovnaké zariadenie z dvoch rôznych API (soundcard vs sounddevice).
+
+        Názvy sa líšia v detailoch ("(Realtek(R) Audio)", "WASAPI"…), preto sa
+        porovnáva normalizovaný začiatok názvu, nie presná zhoda.
+        """
+        na, nb = cls._norm_device(a), cls._norm_device(b)
+        if not na or not nb:
+            return False
+        if na == nb:
+            return True
+        short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+        return len(short) >= 8 and long_.startswith(short)
+
     def configure(self, spec: tuple, src_lang: str, voice: str,
                   out_index: int | None, preset: dict, bypass: bool) -> None:
         self.spec = spec
@@ -108,43 +137,50 @@ class ChannelRunner:
                 out_name = d.name
                 break
         self.echo_risk = bool(spec[0] == "loopback" and out_name
-                              and out_name.lower() == str(in_name).lower())
+                              and self._same_device(in_name, out_name))
 
     # --- beh
     def start(self) -> None:
         self.stop()
         self._stop = threading.Event()
-        self.queue = queue.Queue(maxsize=8)
+        q: queue.Queue = queue.Queue(maxsize=8)
+        self.queue = q
+
         if self.bypass:
             self.thread = threading.Thread(target=self._passthrough_loop, daemon=True)
             self.thread.start()
             return
 
         try:
-            self.listener = (Listener(source=lb_mod.LoopbackStream(self.spec[1]), **self.preset)
-                             if self.spec[0] == "loopback"
-                             else Listener(self.spec[1], **self.preset))
+            listener = (Listener(source=lb_mod.LoopbackStream(self.spec[1]), **self.preset)
+                        if self.spec[0] == "loopback"
+                        else Listener(self.spec[1], **self.preset))
         except Exception as exc:
             self.listener = None
             self.log(f"{self.name}: vstup sa nedá otvoriť — {exc}", "#f4776b")
             return
-        self.thread = threading.Thread(target=self._listen_loop, daemon=True)
-        self.worker = threading.Thread(target=self._work_loop, daemon=True)
+
+        self.listener = listener
+        self.thread = threading.Thread(target=self._listen_loop, args=(listener, q), daemon=True)
+        self.worker = threading.Thread(target=self._work_loop, args=(listener, q), daemon=True)
         self.thread.start()
         self.worker.start()
 
     def stop(self) -> None:
         self._stop.set()
-        if self.listener is not None:
-            self.listener.stop()
-        if self.thread is not None:
-            self.thread.join(timeout=2.0)
-        self.listener = None
-        self.thread = None
+        listener = self.listener
+        q = self.queue
+        if listener is not None:
+            listener.stop()
         try:
-            self.queue.put_nowait(None)
+            q.put_nowait(None)          # prebudí worker
         except Exception:
             pass
+        for thread in (self.thread, self.worker):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=4.0)
+        self.listener = None
+        self.thread = None
         self.worker = None
 
     @property
@@ -152,36 +188,38 @@ class ChannelRunner:
         return self.thread is not None and self.thread.is_alive()
 
     # --- preklad
-    def _listen_loop(self) -> None:
+    def _listen_loop(self, listener: Listener, q: queue.Queue) -> None:
         try:
-            self.listener.run(self._enqueue,
-                              on_level=lambda p, s: self.emit(("level", self.name, p, s)))
+            listener.run(lambda u: self._enqueue(q, u),
+                         on_level=lambda p, s: self.emit(("level", self.name, p, s)))
         except Exception as exc:
             self.log(f"{self.name}: počúvanie zlyhalo — {exc}", "#f4776b")
+            self.emit(("dead", self.name, str(exc)))
 
-    def _enqueue(self, utterance) -> None:
+    @staticmethod
+    def _enqueue(q: queue.Queue, utterance) -> None:
         try:
-            self.queue.put_nowait(utterance)
+            q.put_nowait(utterance)
         except queue.Full:
             try:
-                self.queue.get_nowait()
-                self.queue.put_nowait(utterance)
+                q.get_nowait()
+                q.put_nowait(utterance)
             except Exception:
                 pass
 
-    def _work_loop(self) -> None:
-        while True:
+    def _work_loop(self, listener: Listener, q: queue.Queue) -> None:
+        while not self._stop.is_set():
             try:
-                utterance = self.queue.get(timeout=0.2)
+                utterance = q.get(timeout=0.2)
             except queue.Empty:
-                if self.listener is None:
+                if listener.stop_event.is_set():
                     return
                 continue
             if utterance is None:
                 return
             on_play = None
-            if self.echo_risk and self.listener is not None:
-                on_play = lambda dur, l=self.listener: l.mute_for(dur + 0.25)  # noqa: E731
+            if self.echo_risk:
+                on_play = lambda dur, l=listener: l.mute_for(dur + 0.25)  # noqa: E731
             try:
                 res = self.pipeline.process(
                     utterance.audio, utterance.samplerate, self.src_lang, self.voice,
@@ -192,11 +230,14 @@ class ChannelRunner:
                 res = Result()
                 res.warnings.append(f"Chyba: {exc}")
             self.emit(("result", self.name, res))
+            if self._stop.is_set():
+                return
 
     # --- bypass: vstup -> výstup bez prekladu
     def _passthrough_loop(self) -> None:
         source = None
         in_stream = None
+        resampler = None
         try:
             if self.spec[0] == "loopback":
                 source = lb_mod.LoopbackStream(self.spec[1])
@@ -214,7 +255,16 @@ class ChannelRunner:
             if self.out_index is None:
                 self.log(f"{self.name}: bypass bez výstupu", "#f4776b")
                 return
-            out_sr = int(sd.query_devices(self.out_index)["default_samplerate"])
+
+            # ak výstup zvládne vstupnú frekvenciu, neprevzorkováva sa vôbec
+            out_sr = in_sr
+            try:
+                sd.check_output_settings(device=self.out_index, samplerate=in_sr,
+                                         channels=1, dtype="float32")
+            except Exception:
+                out_sr = int(sd.query_devices(self.out_index)["default_samplerate"])
+                resampler = StreamingResampler(in_sr, out_sr)
+
             n = max(1, int(in_sr * BLOCK_SEC))
             with sd.OutputStream(device=self.out_index, samplerate=out_sr, channels=1,
                                  dtype="float32", blocksize=n) as out:
@@ -224,14 +274,17 @@ class ChannelRunner:
                     if block.size == 0:
                         time.sleep(0.01)
                         continue
-                    if in_sr != out_sr:
-                        block = resample_fft(block, in_sr, out_sr)
+                    if resampler is not None:
+                        block = resampler.process(block)
+                        if block.size == 0:
+                            continue
                     try:
                         out.write(np.ascontiguousarray(block.reshape(-1, 1), dtype=np.float32))
                     except Exception:
                         break
         except Exception as exc:
             self.log(f"{self.name}: presun zlyhal — {exc}", "#f4776b")
+            self.emit(("dead", self.name, str(exc)))
         finally:
             try:
                 if in_stream is not None:
@@ -508,6 +561,14 @@ class MainWindow(QMainWindow):
     # --------------------------------------------------------------- udalosti
     def _on_event(self, payload: tuple) -> None:
         kind = payload[0]
+        if kind == "dead":
+            _, name, msg = payload
+            key = next((k for k, r in self.runners.items() if r.name == name), None)
+            if key:
+                self.ui[key]["state"].setText("○ spadol")
+                self.ui[key]["state"].setStyleSheet("color:#f4776b; font-weight:bold;")
+            self.log(f"{name}: kanál zastavený — {msg}", "#f4776b")
+            return
         if kind == "stage":
             _, name, stage, text = payload
             color = {"stt": "#7dd3a0", "mt": "#8ab4f8", "warn": "#f5b455",
