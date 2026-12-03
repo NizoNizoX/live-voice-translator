@@ -57,6 +57,7 @@ class LoopbackStream:
         self._q: queue.Queue = queue.Queue(maxsize=64)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._error: Exception | None = None
 
     def start(self) -> None:
         self._rec.__enter__()
@@ -67,7 +68,10 @@ class LoopbackStream:
         while not self._stop.is_set():
             try:
                 data = self._rec.record(numframes=self.block)
-            except Exception:
+            except Exception as exc:
+                # odpojené zariadenie: chybu si odlož, inak kanál
+                # "beží" navždy a len ticho vracia prázdne vzorky
+                self._error = exc
                 break
             mono = np.asarray(data, dtype=np.float32).mean(axis=1)
             try:
@@ -80,6 +84,8 @@ class LoopbackStream:
                     pass
 
     def read(self, n: int) -> np.ndarray:
+        if self._error is not None:
+            raise RuntimeError(f"Loopback {self.speaker} zlyhal: {self._error}")
         out: list[np.ndarray] = []
         need = n
         while need > 0:

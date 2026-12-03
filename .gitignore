@@ -13,6 +13,7 @@ device_settings.json
 gui_smoke*.png
 tools/ukazka_gui.png
 crash.log
+review_bundle.txt
 *.wav
 *.mp3
 

@@ -68,6 +68,10 @@ DEFAULT_CONFIG = {
     "stt_provider": "auto",   # auto | groq | local
     "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
     "stt_filter_hallucinations": True,
+    # kanál 1 (typicky mikrofón -> kábel) a kanál 2 (loopback -> slúchadlá);
+    # hodnoty: názov zariadenia (loopback) alebo [názov, hostAPI]
+    "ch1_in": None, "ch1_lang": "sk", "ch1_out": None, "ch1_voice": "en-US-AriaNeural",
+    "ch2_in": None, "ch2_lang": "en", "ch2_out": None, "ch2_voice": "sk-SK-LukasNeural",
 }
 
 #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
@@ -109,7 +113,7 @@ def load_config() -> dict:
         try:
             data = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
+                cfg.update({k: v for k, v in data.items() if v is not None})
         except (OSError, ValueError):
             pass
     return cfg
