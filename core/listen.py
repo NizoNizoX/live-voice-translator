@@ -39,7 +39,8 @@ class Listener:
                  min_speech: float = 0.35, silence_end: float = 0.55,
                  max_len: float = 12.0, pre_roll: float = 0.30,
                  block: float = 0.05, floor_floor: float = 0.006,
-                 rel: float = 3.0, source=None):
+                 rel: float = 3.0, source=None, floor_rms: float = 0.004,
+                 rel_rms: float = 2.5):
         self.device = device
         self.source = source           # napr. LoopbackStream; inak mikrofón
         if samplerate:
@@ -55,6 +56,8 @@ class Listener:
         self.block = block
         self.floor_floor = floor_floor
         self.rel = rel
+        self.floor_rms = floor_rms
+        self.rel_rms = rel_rms
         self.stop_event = threading.Event()
         self._mute_until = 0.0
         self.last_peak = 0.0
@@ -65,6 +68,7 @@ class Listener:
         self._silence = 0.0
         self._speaking = False
         self._noise = floor_floor
+        self._noise_rms = floor_floor
 
     # --- ovládanie
     def stop(self) -> None:
@@ -112,6 +116,7 @@ class Listener:
             return
 
         peak = float(np.abs(mono).max()) if mono.size else 0.0
+        rms = float(np.sqrt(np.mean(np.square(mono)))) if mono.size else 0.0
         self.last_peak = peak
 
         if time.monotonic() < self._mute_until:
@@ -123,8 +128,11 @@ class Listener:
                 on_level(peak, "paused")
             return
 
-        threshold = max(self.floor_floor, self._noise * self.rel)
-        loud = peak >= threshold
+        # reč musí mať energiu (RMS), nie len jeden ostrý peak - inak prejde
+        # klikanie a Whisper na šume halucinuje ("Thank you for your attention")
+        thr_peak = max(self.floor_floor, self._noise * self.rel)
+        thr_rms = max(self.floor_rms, self._noise_rms * self.rel_rms)
+        loud = peak >= thr_peak and rms >= thr_rms
         keep = max(1, int(self.pre_roll / self.block))
 
         if not self._speaking:
@@ -133,6 +141,7 @@ class Listener:
                 self._buffer = self._buffer[-keep:]
             if not loud:
                 self._noise = 0.98 * self._noise + 0.02 * peak
+                self._noise_rms = 0.98 * self._noise_rms + 0.02 * rms
             if loud:
                 self._speaking = True
                 self._speech_len = dur

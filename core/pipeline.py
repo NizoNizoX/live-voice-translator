@@ -13,6 +13,7 @@ import numpy as np
 
 from . import dsp
 from . import tts as tts_mod
+from .filters import is_hallucination
 from .settings import load_config, voice_lang
 from .stt import STTEngine, STTError
 from .translate import DeepSeekTranslator, TranslateError
@@ -53,6 +54,7 @@ class VoicePipeline:
         cfg = load_config()
         self.stt = stt or STTEngine(provider=cfg.get("stt_provider", "auto"),
                                     max_per_minute=int(cfg.get("stt_max_per_minute", 18)))
+        self.filter_hallucinations = bool(cfg.get("stt_filter_hallucinations", True))
         self._last_backend = "groq"
         self.translator = translator or DeepSeekTranslator()
         if min_seconds is not None:
@@ -101,6 +103,11 @@ class VoicePipeline:
         if not res.text or len(res.text.strip()) < 2:
             res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
             emit("warn", res.warnings[-1])
+            return res
+        if self.filter_hallucinations and is_hallucination(res.text):
+            res.warnings.append(f"Ticho/šum – ignorované: „{res.text[:40]}\"")
+            emit("warn", res.warnings[-1])
+            res.text = ""
             return res
         emit("stt", f"[{src_lang.upper()}] {res.text}")
 
