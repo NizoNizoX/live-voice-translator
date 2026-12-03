@@ -22,6 +22,7 @@ import sounddevice as sd                   # noqa: E402
 import soundfile as sf                     # noqa: E402
 
 from core import devices as dev_mod        # noqa: E402
+from core import tts as tts_mod            # noqa: E402
 
 
 def main() -> int:
@@ -30,6 +31,9 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=8.0)
     ap.add_argument("--rate", type=int, default=0, help="0 = default zariadenia")
     ap.add_argument("--out", default="")
+    ap.add_argument("--no-beep", action="store_true", help="bez tónu na začiatku a konci")
+    ap.add_argument("--beep-device", type=int, default=None,
+                    help="index výstupu pre tón (default: systémový výstup)")
     args = ap.parse_args()
 
     pool = dev_mod.inputs()
@@ -42,12 +46,18 @@ def main() -> int:
     out = Path(args.out) if args.out else Path(os.environ.get("TEMP", ".")) / f"mic_{sr}.wav"
 
     print(f"zariadenie: {dev.label()}  rate {sr} Hz  ({args.seconds:.0f} s)", flush=True)
+    beep_dev = args.beep_device if args.beep_device is not None else None
     frames: list[np.ndarray] = []
     try:
         with sd.InputStream(device=dev.index, channels=1, samplerate=sr, dtype="float32",
                             callback=lambda i, f, t, s: frames.append(i.copy())):
+            if not args.no_beep:
+                tts_mod.beep(beep_dev, 990.0, 140)
             print("HOVOR TERAZ…", flush=True)
             time.sleep(args.seconds)
+            if not args.no_beep:
+                tts_mod.beep(beep_dev, 660.0, 200)
+                print("STOP – nahrávanie skončilo.", flush=True)
     except Exception as exc:
         print("stream zlyhal:", exc)
         return 1

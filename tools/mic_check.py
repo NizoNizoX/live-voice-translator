@@ -21,6 +21,7 @@ import numpy as np                        # noqa: E402
 import sounddevice as sd                   # noqa: E402
 
 from core import devices as dev_mod        # noqa: E402
+from core import tts as tts_mod            # noqa: E402
 from core.settings import load_env         # noqa: E402
 
 BLOCK = 0.05          # 50 ms okno
@@ -36,6 +37,8 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=30.0, help="ako dlho čakať na reč")
     ap.add_argument("--max", type=float, default=15.0, help="max. dĺžka nahrávky")
     ap.add_argument("--no-stt", action="store_true")
+    ap.add_argument("--no-beep", action="store_true", help="bez tónov (inak pípne pri reči a na konci)")
+    ap.add_argument("--beep-device", type=int, default=None)
     args = ap.parse_args()
 
     load_env()
@@ -70,6 +73,8 @@ def main() -> int:
                     buffer = buffer[-int(args.max / BLOCK) - keep:]
                 if peak >= SPEECH_PEAK and not speech_started:
                     speech_started = True
+                    if not args.no_beep:
+                        tts_mod.beep(args.beep_device, 990.0, 140)
                     print(f"  reč zaznamenaná (peak {peak:.3f}), nahrávam…", flush=True)
                 if speech_started:
                     # prah ticha relatívne k najhlasnejšiemu oknu: mikrofón na 90 %
@@ -87,6 +92,8 @@ def main() -> int:
         audio = np.concatenate(buffer).reshape(-1) if buffer else np.zeros(0, np.float32)
         dur = len(audio) / sr
         peak = float(np.abs(audio).max()) if len(audio) else 0.0
+        if speech_started and not args.no_beep:
+            tts_mod.beep(args.beep_device, 660.0, 200)
         print(f"zachytené: {dur:.2f} s, peak {peak:.4f}")
         if not speech_started:
             print("  ŽIADNA REČ: mikrofón je stlmený, vypnutý alebo Bluetooth nevypol HFP režim.")

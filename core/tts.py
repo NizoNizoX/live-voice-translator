@@ -90,3 +90,12 @@ def speak(text: str, voice: str, device: int | None, gain: float = 1.0,
     samples, sr = decode(mp3)
     play(samples, sr, device, gain=gain)
     return samples, sr
+
+
+def beep(device: int | None, freq: float = 880.0, ms: int = 130, gain: float = 0.25) -> None:
+    """Krátky tón - sluchová značka „nahrávam" / „koniec", aby človek nemusel
+    pozerať na konzolu a vedel, kedy má prestať hovoriť."""
+    sr = 48000
+    n = max(1, sr * ms // 1000)
+    tone = 0.5 * np.sin(2 * np.pi * freq * np.arange(n) / sr) * np.hanning(n)
+    play(tone.astype(np.float32), sr, device, gain=gain)
