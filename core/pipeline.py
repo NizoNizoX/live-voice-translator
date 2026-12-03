@@ -105,7 +105,7 @@ class VoicePipeline:
         try:
             res.text = self.stt.transcribe(
                 audio, samplerate, language=src_lang,
-                prompt_text=context.last_text() if context is not None else "")
+                prompt_text=context.last_text(src_lang) if context is not None else "")
         except STTError as exc:
             emit("error", str(exc))
             res.warnings.append(str(exc))
