@@ -17,6 +17,11 @@ import numpy as np
 
 try:
     import soundcard as sc
+    try:
+        from soundcard import SoundcardRuntimeWarning
+        warnings.filterwarnings("ignore", category=SoundcardRuntimeWarning)
+    except Exception:
+        warnings.filterwarnings("ignore", message=".*data discontinuity.*")
 except Exception:  # pragma: no cover
     sc = None
 
@@ -54,7 +59,6 @@ class LoopbackStream:
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
-        warnings.filterwarnings("ignore", category=UserWarning)
         self._rec.__enter__()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
