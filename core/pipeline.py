@@ -17,7 +17,7 @@ from . import tts as tts_mod
 from .filters import is_hallucination, is_tiny
 from .settings import load_config, voice_lang
 from .stt import STTEngine, STTError
-from .translate import DeepSeekTranslator, TranslateError
+from .translate import make_translator, TranslateError
 from .tts import TTSError
 
 Emit = Callable[[str, str], None]
@@ -58,7 +58,7 @@ class VoicePipeline:
         self.filter_hallucinations = bool(cfg.get("stt_filter_hallucinations", True))
         self._last_backend = "groq"
         self._backend_lock = threading.Lock()
-        self.translator = translator or DeepSeekTranslator()
+        self.translator = translator or make_translator(cfg)
         if min_seconds is not None:
             self.MIN_SECONDS = float(min_seconds)
 

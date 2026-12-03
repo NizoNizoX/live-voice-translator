@@ -65,7 +65,9 @@ DEFAULT_CONFIG = {
     "talk_out_name": "",
     "talk_out_hostapi": "",
     "talk_voice": "en-US-AndrewNeural",
-    "stt_provider": "auto",   # auto | groq | local
+    "stt_provider": "auto",
+    "translator_backend": "deepseek",           # deepseek (0,57 s) | gemini (2,0 s)
+    "translator_model": "gemini-4-hydrogen",
     "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
     "stt_filter_hallucinations": True,
     # kanál 1 (typicky mikrofón -> kábel) a kanál 2 (loopback -> slúchadlá);
