@@ -83,7 +83,16 @@ class VoicePipeline:
         if bypass:
             emit("play", "Bypass: prehrávam pôvodný zvuk bez prekladu")
             t0 = time.perf_counter()
-            res.t_play = tts_mod.play(audio, samplerate, out_device, gain=gain)
+            # rovnaké pravidlo ako pri preklade: ak by výstup mohol vliezť do
+            # vstupu (loopback), počas prehratia sa nepočúva
+            if on_play:
+                on_play(res.duration)
+            try:
+                res.t_play = tts_mod.play(audio, samplerate, out_device, gain=gain)
+            except TTSError as exc:
+                emit("error", str(exc))
+                res.warnings.append(str(exc))
+                return res
             res.bypassed = True
             emit("done", f"Bypass hotový ({time.perf_counter() - t0:.2f} s)")
             return res

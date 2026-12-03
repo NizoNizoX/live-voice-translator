@@ -123,8 +123,26 @@ def api_key() -> str:
     raise SystemExit("GOOGLE_API_KEY sa nenašiel")
 
 
+REPO_BASE = "https://raw.githubusercontent.com/NizoNizoX/live-voice-translator/main/"
+
+REPO_PROMPT = """Si senior Python/audio engineer. Repozitár (verejný) si prečítaj SÁM cez
+URL - používaj výhradne surové súbory, nie HTML stránky:
+
+{catalog}
+základ URL: {base}
+
+Úloha: {task}
+
+Pravidlá:
+- Otvor si len súbory, ktoré na odpoveď potrebuješ (max 4).
+- Necituj celé súbory; pri náleze uveď súbor:riadok a príčinu v 1-2 vetách.
+- Ak je všetko v poriadku, napíš "Bez nálezov".
+- Max 350 slov.
+"""
+
+
 def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
-         level: str | None = None) -> tuple[str, dict]:
+         level: str | None = None, url_tools: bool = False) -> tuple[str, dict]:
     key = api_key()
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
            f"{model}:generateContent?key={key}")
@@ -157,13 +175,34 @@ def main() -> int:
                     help="rozpočet na uvažovanie v tokenoch (0 = vypnuté); ignorované s --level")
     ap.add_argument("--level", default=None, choices=["low", "medium", "high"],
                     help="úroveň uvažovania namiesto tokenového rozpočtu")
+    ap.add_argument("--repo", action="store_true",
+                    help="nechaj model čítať súbory z GitHubu cez url_context")
+    ap.add_argument("--ask", default=None,
+                    help="otázka pre --repo režim (inak sa použije štandardný audit)")
     ap.add_argument("--batch", choices=sorted(BATCHES), default=None,
                     help="audituj len túto dávku (odporúčané pre carbon)")
     ap.add_argument("--bundle", default=str(ROOT / "review_bundle.txt"))
     ap.add_argument("--out", default=str(ROOT / "review_gemini.md"))
     args = ap.parse_args()
 
-    if args.batch:
+    if args.repo:
+        rows = []
+        for path in sorted(ROOT.glob("*.py")) + sorted((ROOT / "core").glob("*.py")):
+            if path.name.startswith("_"):
+                continue
+            first = ""
+            for line in path.read_text(encoding="utf-8").splitlines()[1:8]:
+                line = line.strip().strip('"')
+                if line and not line.startswith("from") and not line.startswith("import"):
+                    first = line[:70]
+                    break
+            rel = path.relative_to(ROOT).as_posix()
+            rows.append(f"- {rel} ({len(path.read_text(encoding='utf-8').splitlines())} r.) {first}")
+        task = args.ask or ("Prejdi architektúru a nájdi najkritickejšie miesta "
+                            "(súbežnosť, latencia, uvoľňovanie prostriedkov).")
+        prompt = REPO_PROMPT.format(catalog="\n".join(rows), base=REPO_BASE, task=task)
+        print(f"repo režim: {len(rows)} súborov v katalógu, otázka: {task[:60]}")
+    elif args.batch:
         files = BATCHES[args.batch]
         parts = []
         for rel in files:
@@ -187,7 +226,8 @@ def main() -> int:
           f" | prompt ~{len(prompt)//4} tok")
 
     started = time.time()
-    text, meta = call(args.model, prompt, args.max_tokens, args.thinking, args.level)
+    text, meta = call(args.model, prompt, args.max_tokens, args.thinking, args.level,
+                      url_tools=args.repo)
     elapsed = time.time() - started
     usage = meta["usage"]
 

@@ -168,6 +168,7 @@ class LocalSTT:
     """faster-whisper na CPU - bez kvót, prvý beh načíta model (~5 s)."""
 
     _model = None
+    _model_size: str | None = None
     _lock = threading.Lock()
     #: ctranslate2 nie je bezpečné volať z dvoch vlákien naraz
     _transcribe_lock = threading.Lock()
@@ -179,9 +180,11 @@ class LocalSTT:
     def _load(self):
         from faster_whisper import WhisperModel
         with LocalSTT._lock:
-            if LocalSTT._model is None:
+            # veľkosť sa môže zmeniť v konfigurácii; načítaný model sa musí vymeniť
+            if LocalSTT._model is None or LocalSTT._model_size != self.size:
                 LocalSTT._model = WhisperModel(self.size, device="cpu",
                                                compute_type="int8", cpu_threads=self.threads)
+                LocalSTT._model_size = self.size
             return LocalSTT._model
 
     def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:

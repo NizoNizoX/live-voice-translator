@@ -76,7 +76,7 @@ class DeepSeekTranslator:
         if res.status_code != 200:
             raise TranslateError(f"Preklad HTTP {res.status_code}: {res.text[:200]}")
         try:
-            content = res.json()["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, ValueError) as exc:
+            content = res.json()["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
             raise TranslateError("Preklad: nečakaná odpoveď API.") from exc
         return _clean(content)
