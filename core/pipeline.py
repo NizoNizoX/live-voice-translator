@@ -65,7 +65,8 @@ class VoicePipeline:
     def process(self, audio: np.ndarray, samplerate: int, src_lang: str, voice: str,
                 out_device: int | None, bypass: bool = False, emit: Emit | None = None,
                 gain: float = 1.0, play_audio: bool = True,
-                on_play: Callable[[float], None] | None = None) -> Result:
+                on_play: Callable[[float], None] | None = None,
+                playback=None) -> Result:
         emit = emit or _noop
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         res = Result()
@@ -155,15 +156,22 @@ class VoicePipeline:
             mp3 = tts_mod.synthesize(res.translation, voice)
             samples, sr = tts_mod.decode(mp3)
             duration = len(samples) / float(sr) if sr else 0.0
-            if on_play:
-                on_play(duration)
-            if play_audio:
-                tts_mod.play(samples, sr, out_device, gain=gain)
+            if play_audio and playback is not None:
+                # prehratie ide do vlastného vlákna: worker berie ďalšiu vetu
+                # hneď, namiesto čakania 7 s na koniec zvuku
+                playback.submit(samples, sr, out_device, gain, duration)
+            else:
+                if on_play:
+                    on_play(duration)
+                if play_audio:
+                    tts_mod.play(samples, sr, out_device, gain=gain)
         except TTSError as exc:
             emit("error", str(exc))
             res.warnings.append(str(exc))
             return res
         res.t_tts = time.perf_counter() - t0
         res.t_play = duration
-        emit("done", f"Prehrané na výstup {out_device} ({res.t_play:.1f} s zvuku)")
+        emit("done", f"Odovzdané na výstup {out_device} ({res.t_play:.1f} s zvuku)"
+             if playback is not None else
+             f"Prehrané na výstup {out_device} ({res.t_play:.1f} s zvuku)")
         return res
