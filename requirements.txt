@@ -5,3 +5,4 @@ soundfile>=0.12.1
 edge-tts>=6.1.9
 requests>=2.31.0
 keyboard>=0.13.5
+soundcard>=0.4.3

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import time
 
 import edge_tts
 import numpy as np
@@ -31,17 +32,25 @@ async def _collect(text: str, voice: str, rate: str, volume: str) -> bytes:
 
 
 def synthesize(text: str, voice: str, rate: str = "+0%", volume: str = "+0%") -> bytes:
-    """Text -> MP3 bajty (bez dočasných súborov)."""
+    """Text -> MP3 bajty (bez dočasných súborov).
+
+    Edge TTS občas zatvorí spojenie (1006 / NoAudioReceived). Jeden pokus
+    navyše je lacnejší než stratená veta v hovore.
+    """
     text = (text or "").strip()
     if not text:
         raise TTSError("Nie je čo syntetizovať (prázdny text).")
-    try:
-        audio = asyncio.run(_collect(text, voice, rate, volume))
-    except Exception as exc:  # edge-tts hádže rôzne výnimky (sieť, NoAudioReceived)
-        raise TTSError(f"TTS zlyhalo: {exc}") from exc
-    if not audio:
-        raise TTSError("TTS nevrátilo žiadne audio.")
-    return audio
+    last: Exception | None = None
+    for attempt in range(3):
+        try:
+            audio = asyncio.run(_collect(text, voice, rate, volume))
+            if audio:
+                return audio
+            last = TTSError("TTS nevrátilo žiadne audio.")
+        except Exception as exc:  # sieť, 1006, NoAudioReceived
+            last = exc
+        time.sleep(0.35 * (attempt + 1))
+    raise TTSError(f"TTS zlyhalo: {last}")
 
 
 def decode(mp3: bytes) -> tuple[np.ndarray, int]:

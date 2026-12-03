@@ -20,7 +20,7 @@ from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QGridLayout, QGroupBox, QHBoxLayout,
-    QLabel, QMainWindow, QMessageBox, QPushButton, QStackedWidget, QTextEdit,
+    QLabel, QMainWindow, QMessageBox, QPushButton, QScrollArea, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)
         self.refresh_devices(keep=True)
         self._restore_prefs()
-        self.log("Pripravené. PTT: drž Space. Počúvanie: prepni režim a daj Začať počúvať.", "#7dd3a0")
+        self.log("Pripravené. Obe vetvy môžu bežať súčasne: PTT drž Space, počúvanie daj Začať.", "#7dd3a0")
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
@@ -201,17 +201,16 @@ class MainWindow(QMainWindow):
         left = QVBoxLayout()
         left.setSpacing(12)
 
-        # --- prepínač režimu: dva smery prekladu
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("Režim:"))
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItem("Hovorím ja → do hovoru (SK→EN), PTT", "ptt")
-        self.mode_combo.addItem("Počúvam hovor → do slúchadiel (EN→SK)", "listen")
-        mode_row.addWidget(self.mode_combo, 1)
-        left.addLayout(mode_row)
-
-        self.stack = QStackedWidget()
-        left.addWidget(self.stack, 1)
+        # dve nezávislé vetvy - obe bežia súčasne, žiadne prepínanie režimu
+        self.pages = QWidget()
+        pages_layout = QVBoxLayout(self.pages)
+        pages_layout.setContentsMargins(0, 0, 0, 0)
+        pages_layout.setSpacing(12)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.pages)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        left.addWidget(self.scroll, 1)
 
         # ===================== stránka 1: Push-to-Talk (ja hovorím)
         page_ptt = QWidget()
@@ -274,7 +273,7 @@ class MainWindow(QMainWindow):
         self.test_btn = QPushButton("Test výstupu (krátka veta vybraným hlasom)")
         l1.addWidget(self.test_btn)
         l1.addStretch(1)
-        self.stack.addWidget(page_ptt)
+        pages_layout.addWidget(page_ptt)
 
         # ===================== stránka 2: počúvanie hovoru (protistrana hovorí)
         page_listen = QWidget()
@@ -365,7 +364,8 @@ class MainWindow(QMainWindow):
         run.addWidget(self.listen_level)
         l2.addWidget(box_run)
         l2.addStretch(1)
-        self.stack.addWidget(page_listen)
+        pages_layout.addWidget(page_listen)
+        pages_layout.addStretch(1)
 
         # --- spoločný stav
         self.status_lbl = QLabel("Pripravené")
@@ -418,7 +418,6 @@ class MainWindow(QMainWindow):
         self.sig_level.connect(self._on_level)
         self.sig_listen_result.connect(self._on_listen_result)
         self.sig_talk_result.connect(self._on_talk_result)
-        self.mode_combo.currentIndexChanged.connect(self._apply_mode)
         self.listen_btn.clicked.connect(self._toggle_listening)
         self.listen_refresh_btn.clicked.connect(lambda: self.refresh_devices(keep=False))
         self.listen_in_combo.currentIndexChanged.connect(self._save_prefs)
@@ -446,6 +445,13 @@ class MainWindow(QMainWindow):
             self.in_combo.addItem(dev.label(), (dev.name, dev.hostapi))
             self.listen_in_combo.addItem(dev.label(), (dev.name, dev.hostapi))
             self.talk_mic_combo.addItem(dev.label(), (dev.name, dev.hostapi))
+        # loopback: počúvanie výstupu bez kábla (WASAPI loopback cez soundcard)
+        try:
+            from core import loopback as lb_mod
+            for spk in lb_mod.speakers():
+                self.listen_in_combo.addItem(f"{spk}  [Loopback]", ("loopback", spk))
+        except Exception:
+            pass
         for dev in dev_mod.outputs():
             self.out_combo.addItem(dev.label(), (dev.name, dev.hostapi))
             self.listen_out_combo.addItem(dev.label(), (dev.name, dev.hostapi))
@@ -506,15 +512,6 @@ class MainWindow(QMainWindow):
                 return
 
     def _restore_prefs(self) -> None:
-        # režim nastav ako prvý: ostatné prepínače pri obnove volajú _save_prefs
-        # a ten by inak zapísal ešte starý režim
-        idx = self.mode_combo.findData(self.cfg.get("mode", "ptt"))
-        if idx >= 0:
-            self.mode_combo.blockSignals(True)
-            self.mode_combo.setCurrentIndex(idx)
-            self.mode_combo.blockSignals(False)
-        self._apply_mode(save=False)
-
         idx = self.src_combo.findData(self.cfg["src_lang"])
         if idx >= 0:
             self.src_combo.setCurrentIndex(idx)
@@ -550,7 +547,6 @@ class MainWindow(QMainWindow):
             "tgt_voice": self.voice_combo.currentData() or "en-US-AriaNeural",
             "bypass": self.bypass_chk.isChecked(),
             "global_hotkey": self.hotkey_chk.isChecked(),
-            "mode": self.mode_combo.currentData() or "ptt",
             "listen_input_name": lin_data[0], "listen_input_hostapi": lin_data[1],
             "listen_lang": self.listen_lang_combo.currentData() or "en",
             "listen_voice": self.listen_voice_combo.currentData() or "sk-SK-LukasNeural",
@@ -564,19 +560,6 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
 
     # ------------------------------------------------- režim počúvania
-    def _apply_mode(self, save: bool = True) -> None:
-        mode = self.mode_combo.currentData() or "ptt"
-        self.stack.setCurrentIndex(0 if mode == "ptt" else 1)
-        self.cfg["mode"] = mode
-        if mode != "ptt":
-            self.stop_recording()
-        else:
-            self.stop_listening()
-        if save:
-            self._save_prefs()
-            self.log("Režim: " + ("hovorím ja (SK→EN, PTT)"
-                                  if mode == "ptt" else "počúvam hovor (EN→SK)"), "#8ab4f8")
-
     def _toggle_listening(self) -> None:
         if self.listener is not None:
             self.stop_listening()
@@ -585,8 +568,7 @@ class MainWindow(QMainWindow):
 
     def start_listening(self) -> None:
         data = self.listen_in_combo.currentData()
-        dev = dev_mod.find(dev_mod.inputs(), *data) if data else None
-        if dev is None:
+        if not data:
             self.log("Nie je vybraný vstup zvuku hovoru.", "#f4776b")
             return
         out_data = self.listen_out_combo.currentData()
@@ -594,13 +576,26 @@ class MainWindow(QMainWindow):
         self._listen_out_idx = out_dev.index if out_dev else None
         self._listen_lang = self.listen_lang_combo.currentData() or "en"
         self._listen_voice = self.listen_voice_combo.currentData() or "sk-SK-LukasNeural"
-        self._listen_echo_risk = self._compute_echo_risk(dev, out_dev)
+        preset = LISTEN_PRESETS.get(self.listen_preset_combo.currentData() or "fast",
+                                    LISTEN_PRESETS["fast"])
         self.listen_queue = queue.Queue(maxsize=6)
 
         try:
-            preset = LISTEN_PRESETS.get(self.listen_preset_combo.currentData() or "fast",
-                                        LISTEN_PRESETS["fast"])
-            self.listener = Listener(dev.index, **preset)
+            if data[0] == "loopback":
+                from core import loopback as lb_mod
+                src = lb_mod.LoopbackStream(data[1])
+                self._listen_echo_risk = bool(
+                    out_dev and (out_dev.name or "").lower() == data[1].lower())
+                self.listener = Listener(source=src, **preset)
+                dev_label = f"{data[1]} [Loopback]"
+            else:
+                dev = dev_mod.find(dev_mod.inputs(), *data)
+                if dev is None:
+                    self.log("Vybraný vstup sa nenašiel (odpojené zariadenie?).", "#f4776b")
+                    return
+                self._listen_echo_risk = self._compute_echo_risk(dev, out_dev)
+                self.listener = Listener(dev.index, **preset)
+                dev_label = f"{dev.name} [{dev.hostapi}]"
         except Exception as exc:
             self.listener = None
             self.log(f"Vstup sa nedá otvoriť: {exc}", "#f4776b")
@@ -615,7 +610,7 @@ class MainWindow(QMainWindow):
         self.listen_btn.setStyleSheet(
             "QPushButton { background:#e5484d; color:#fff; font-size:16px; font-weight:bold;"
             " border:none; border-radius:12px; }")
-        self.log(f"Počúvam: {dev.name} [{dev.hostapi}] · "
+        self.log(f"Počúvam: {dev_label} · "
                  f"{self._listen_lang.upper()} → {voice_lang(self._listen_voice).upper()} · "
                  f"do {out_dev.name if out_dev else 'default'}", "#8ab4f8")
         self.sig_status.emit("● Počúvam hovor…", "#7dd3a0")
@@ -812,8 +807,6 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- PTT
     def _on_ptt_signal(self, kind: str) -> None:
-        if self.mode_combo.currentData() != "ptt":
-            return
         if kind == "down":
             self.start_recording()
         else:
@@ -838,7 +831,7 @@ class MainWindow(QMainWindow):
         nespustilo - presne to sa deje pri bežnom keyPressEvent.
         """
         etype = event.type()
-        if self.mode_combo.currentData() == "ptt" and etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+        if etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
             if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
                 if QApplication.activePopupWidget() is None:
                     if etype == QEvent.Type.KeyPress:
@@ -849,8 +842,6 @@ class MainWindow(QMainWindow):
         return super().eventFilter(obj, event)
 
     def start_recording(self) -> None:
-        if self.mode_combo.currentData() != "ptt":
-            return
         if self.state == "recording":
             return
         if self.state == "busy":
