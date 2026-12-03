@@ -66,7 +66,6 @@ def main() -> int:
 
     def on_utterance(utt) -> None:
         print(f"→ výpoveď {utt.duration:.1f} s, prevod…", flush=True)
-        listener.mute_for(utt.duration + 3.0)
         res = pipeline.process(utt.audio, utt.samplerate, "en", args.voice, out.index,
                                emit=lambda s, t: print(f"   [{s}] {t}", flush=True))
         done.append(res)

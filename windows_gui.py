@@ -162,6 +162,7 @@ class MainWindow(QMainWindow):
         self._listen_out_idx: int | None = None
         self._listen_lang = "en"
         self._listen_voice = "sk-SK-LukasNeural"
+        self._listen_echo_risk = False
 
         self.setWindowTitle(APP_TITLE)
         self.setStyleSheet(DARK)
@@ -538,6 +539,7 @@ class MainWindow(QMainWindow):
         self._listen_out_idx = out_dev.index if out_dev else None
         self._listen_lang = self.listen_lang_combo.currentData() or "en"
         self._listen_voice = self.listen_voice_combo.currentData() or "sk-SK-LukasNeural"
+        self._listen_echo_risk = self._compute_echo_risk(dev, out_dev)
         self.listen_queue = queue.Queue(maxsize=6)
 
         try:
@@ -610,18 +612,36 @@ class MainWindow(QMainWindow):
                 continue
             if utt is None:
                 return
+
             listener = self.listener
-            if listener is not None:
-                # počas vlastného prekladu nepočúvaj (inak by sa nahral sám)
-                listener.mute_for(utt.duration + 3.0)
+            # Počúvanie sa pozastaví LEN ak hrozí, že by appka nahrala vlastný
+            # preklad (Stereo Mix alebo mikrofón + reproduktory). Pri vstupe
+            # z virtuálneho kábla a výstupe do slúchadiel sa nepozastavuje nic.
+            on_play = None
+            if listener is not None and self._listen_echo_risk:
+                on_play = lambda dur, l=listener: l.mute_for(dur + 0.25)  # noqa: E731
             try:
                 res = self.pipeline.process(
                     utt.audio, utt.samplerate, self._listen_lang, self._listen_voice,
-                    self._listen_out_idx, emit=lambda s, t: self.sig_event.emit(s, t))
+                    self._listen_out_idx, emit=lambda s, t: self.sig_event.emit(s, t),
+                    on_play=on_play)
             except Exception as exc:
                 res = Result()
                 res.warnings.append(f"Chyba: {exc}")
             self.sig_listen_result.emit(res)
+
+    @staticmethod
+    def _compute_echo_risk(in_dev, out_dev) -> bool:
+        """Hrozí spätná väzba (appka by nahrala vlastný preklad)?"""
+        iname = (in_dev.name or "").lower() if in_dev else ""
+        oname = (out_dev.name or "").lower() if out_dev else ""
+        if "stereo mix" in iname or "loopback" in iname or "what u hear" in iname:
+            return True
+        if "cable" in iname or "virtual" in iname:
+            return False
+        speakerish = any(w in oname for w in ("speaker", "reproduktor"))
+        headphonish = any(w in oname for w in ("headphone", "headset", "slúchad"))
+        return speakerish and not headphonish
 
     def _on_level(self, peak: float, state: str) -> None:
         bars = min(10, int(peak * 60))
