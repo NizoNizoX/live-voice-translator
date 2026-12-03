@@ -67,10 +67,11 @@ def _fit_rate(samples: np.ndarray, samplerate: int, device: int | None) -> tuple
         return samples, samplerate
     except Exception:
         pass
-    if device is None:
-        return samples, samplerate
     try:
-        native = int(sd.query_devices(device)["default_samplerate"])
+        # pri device=None treba zistiť defaultný výstup, inak sa 24 kHz z Edge TTS
+        # pošle do zariadenia, ktoré ich neprijme, a prehratie zlyhá
+        info = sd.query_devices(None, "output") if device is None else sd.query_devices(device)
+        native = int(info["default_samplerate"])
     except Exception:
         return samples, samplerate
     if native == samplerate or native <= 0:

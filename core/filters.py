@@ -47,8 +47,20 @@ def _content(text: str) -> str:
     return " ".join(w for w in normalise(text).split() if len(w) > 1)
 
 
+#: krátke odpovede, ktoré v hovore nesú význam ("No.", "Ok.", "Ja.")
+SHORT_WORDS = {"no", "nie", "ok", "go", "stop", "ja", "ty", "my", "hej", "jo",
+               "yes", "yeah", "nope", "wait", "now", "why", "ano"}
+
+
 def is_tiny(text: str) -> bool:
-    """Úlomky bez informácie ("S.", "It's", "ok") - zahadzujú sa vždy."""
+    """Úlomky bez informácie ("S.", "It's") - zahadzujú sa vždy.
+
+    Krátke slová ako "No." alebo "Ok." sú v hovore normálna odpoveď, preto
+    majú výnimku; bez nej sa jednoslovné odpovede protistrany stratili.
+    """
+    norm = normalise(text)
+    if norm in SHORT_WORDS:
+        return False
     letters = sum(1 for ch in _content(text) if ch.isalpha())
     return letters < 3
 
