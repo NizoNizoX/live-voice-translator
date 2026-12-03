@@ -4,8 +4,10 @@ PTT sa na tento smer nehodí: druhý človek hovorí kedy chce. Preto sa vstup
 člení na výpovede podľa energie - reč začína, keď úroveň vyskočí nad šumové
 dno, a končí, keď je ticho dosť dlho (alebo keď výpoveď prekročí maximum).
 
-Vstupom býva "Stereo Mix" (čo PC prehráva) alebo "CABLE Output" (ak výstup
-hovoru ide do virtuálneho kábla).
+Vstup môže byť:
+- mikrofón / virtuálny kábel cez sounddevice (`device`)
+- WASAPI loopback ľubovoľného reproduktora cez `core.loopback.LoopbackStream`
+  (`source`) - netreba druhý kábel, stačí počúvať výstup, na ktorý hrá Teams.
 """
 from __future__ import annotations
 
@@ -33,13 +35,19 @@ class Utterance:
 class Listener:
     """Blokujúci cyklus: čítaj bloky, skladaj výpovede, volaj `on_utterance`."""
 
-    def __init__(self, device: int, samplerate: int | None = None,
+    def __init__(self, device: int | None = None, samplerate: int | None = None,
                  min_speech: float = 0.35, silence_end: float = 0.55,
                  max_len: float = 12.0, pre_roll: float = 0.30,
                  block: float = 0.05, floor_floor: float = 0.006,
-                 rel: float = 3.0):
+                 rel: float = 3.0, source=None):
         self.device = device
-        self.samplerate = samplerate or int(sd.query_devices(device)["default_samplerate"])
+        self.source = source           # napr. LoopbackStream; inak mikrofón
+        if samplerate:
+            self.samplerate = int(samplerate)
+        elif source is not None:
+            self.samplerate = int(source.samplerate)
+        else:
+            self.samplerate = int(sd.query_devices(device)["default_samplerate"])
         self.min_speech = min_speech
         self.silence_end = silence_end
         self.max_len = max_len
@@ -51,6 +59,12 @@ class Listener:
         self._mute_until = 0.0
         self.last_peak = 0.0
         self.state = "idle"          # idle | speech | paused
+        # stav členenia (aby prežil aj výmenu zdroja)
+        self._buffer: list[np.ndarray] = []
+        self._speech_len = 0.0
+        self._silence = 0.0
+        self._speaking = False
+        self._noise = floor_floor
 
     # --- ovládanie
     def stop(self) -> None:
@@ -70,60 +84,75 @@ class Listener:
     def run(self, on_utterance: Callable[[Utterance], None],
             on_level: Callable[[float, str], None] | None = None) -> None:
         n = max(1, int(self.samplerate * self.block))
-        keep = max(1, int(self.pre_roll / self.block))
-        buffer: list[np.ndarray] = []
-        speech_len = 0.0
-        silence = 0.0
-        speaking = False
-        noise = self.floor_floor
+        if self.source is not None:
+            self.source.start()
+            try:
+                while not self.stop_event.is_set():
+                    block = self.source.read(n)
+                    if block.size:
+                        self._feed(block, on_utterance, on_level)
+            finally:
+                self.source.close()
+            return
 
         with sd.InputStream(device=self.device, channels=1, samplerate=self.samplerate,
                             dtype="float32", blocksize=n) as stream:
             while not self.stop_event.is_set():
                 block, _ = stream.read(n)
-                mono = block.reshape(-1).astype(np.float32)
-                peak = float(np.abs(mono).max()) if mono.size else 0.0
-                self.last_peak = peak
+                self._feed(block.reshape(-1).astype(np.float32), on_utterance, on_level)
 
-                if time.monotonic() < self._mute_until:
-                    buffer.clear()
-                    speaking = False
-                    speech_len = 0.0
-                    self.state = "paused"
-                    if on_level:
-                        on_level(peak, "paused")
-                    continue
+    def _feed(self, mono: np.ndarray, on_utterance, on_level) -> None:
+        n_expected = max(1, int(self.samplerate * self.block))
+        dur = len(mono) / float(self.samplerate)
+        # zdroj môže vrátiť viac vzoriek naraz - spracuj po blokoch
+        if len(mono) > n_expected * 1.5:
+            step = n_expected
+            for start in range(0, len(mono) - step + 1, step):
+                self._feed(mono[start:start + step], on_utterance, on_level)
+            return
 
-                threshold = max(self.floor_floor, noise * self.rel)
-                loud = peak >= threshold
+        peak = float(np.abs(mono).max()) if mono.size else 0.0
+        self.last_peak = peak
 
-                if not speaking:
-                    # priebežne si drž len pre_roll, aby výpoveď nezačínala v strede slova
-                    buffer.append(mono)
-                    if len(buffer) > keep:
-                        buffer = buffer[-keep:]
-                    if not loud:
-                        noise = 0.98 * noise + 0.02 * peak
-                    if loud:
-                        speaking = True
-                        speech_len = self.block
-                        silence = 0.0
-                        self.state = "speech"
-                else:
-                    buffer.append(mono)
-                    speech_len += self.block
-                    silence = 0.0 if loud else silence + self.block
-                    self.state = "speech"
-                    if silence >= self.silence_end or speech_len >= self.max_len:
-                        audio = np.concatenate(buffer).reshape(-1)
-                        buffer = []
-                        speaking = False
-                        to_send = Utterance(audio=audio, samplerate=self.samplerate,
-                                            peak=float(np.abs(audio).max()) if audio.size else 0.0)
-                        if to_send.duration >= self.min_speech:
-                            on_utterance(to_send)
-                        speech_len = 0.0
-                        silence = 0.0
-                        self.state = "idle"
-                if on_level:
-                    on_level(peak, self.state)
+        if time.monotonic() < self._mute_until:
+            self._buffer.clear()
+            self._speaking = False
+            self._speech_len = 0.0
+            self.state = "paused"
+            if on_level:
+                on_level(peak, "paused")
+            return
+
+        threshold = max(self.floor_floor, self._noise * self.rel)
+        loud = peak >= threshold
+        keep = max(1, int(self.pre_roll / self.block))
+
+        if not self._speaking:
+            self._buffer.append(mono)
+            if len(self._buffer) > keep:
+                self._buffer = self._buffer[-keep:]
+            if not loud:
+                self._noise = 0.98 * self._noise + 0.02 * peak
+            if loud:
+                self._speaking = True
+                self._speech_len = dur
+                self._silence = 0.0
+                self.state = "speech"
+        else:
+            self._buffer.append(mono)
+            self._speech_len += dur
+            self._silence = 0.0 if loud else self._silence + dur
+            self.state = "speech"
+            if self._silence >= self.silence_end or self._speech_len >= self.max_len:
+                audio = np.concatenate(self._buffer).reshape(-1)
+                self._buffer = []
+                self._speaking = False
+                utterance = Utterance(audio=audio, samplerate=self.samplerate,
+                                      peak=float(np.abs(audio).max()) if audio.size else 0.0)
+                self._speech_len = 0.0
+                self._silence = 0.0
+                self.state = "idle"
+                if utterance.duration >= self.min_speech:
+                    on_utterance(utterance)
+        if on_level:
+            on_level(peak, self.state)
