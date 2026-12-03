@@ -65,6 +65,12 @@ class TokenBucket:
         self._times: list[float] = []
         self._lock = threading.Lock()
 
+    def set_limit(self, per_minute: int) -> None:
+        """Free tier má 20 RPM, Developer 400 RPM - limit podľa plánu."""
+        with self._lock:
+            self.per_minute = max(1, int(per_minute))
+            self._times = []
+
     def acquire(self, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + timeout
         while True:
@@ -165,8 +171,11 @@ class LocalSTT:
 class STTEngine:
     """`auto`: Groq, pri 429 lokálny model. `groq` / `local` vynútené."""
 
-    def __init__(self, provider: str = "auto", model_size: str = "small") -> None:
+    def __init__(self, provider: str = "auto", model_size: str = "small",
+                 max_per_minute: int | None = None) -> None:
         self.provider = provider
+        if max_per_minute:
+            BUCKET.set_limit(max_per_minute)
         self.groq = GroqSTT()
         self.local = LocalSTT(model_size) if provider in ("auto", "local") else None
         self.last_backend = "groq"

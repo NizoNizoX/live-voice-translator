@@ -50,8 +50,9 @@ class VoicePipeline:
 
     def __init__(self, stt: STTEngine | None = None, translator: DeepSeekTranslator | None = None,
                  min_seconds: float | None = None):
-        provider = load_config().get("stt_provider", "auto")
-        self.stt = stt or STTEngine(provider=provider)
+        cfg = load_config()
+        self.stt = stt or STTEngine(provider=cfg.get("stt_provider", "auto"),
+                                    max_per_minute=int(cfg.get("stt_max_per_minute", 18)))
         self._last_backend = "groq"
         self.translator = translator or DeepSeekTranslator()
         if min_seconds is not None:

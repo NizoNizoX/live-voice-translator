@@ -66,6 +66,7 @@ DEFAULT_CONFIG = {
     "talk_out_hostapi": "",
     "talk_voice": "en-US-AndrewNeural",
     "stt_provider": "auto",   # auto | groq | local
+    "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
 }
 
 #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac
