@@ -50,6 +50,8 @@ class VoicePipeline:
     MIN_SECONDS = 0.25
     #: pod týmto peakom je nahrávka ticho
     SILENCE_PEAK = 0.0015
+    #: pod týmto RMS je to klik/šum, nie reč - do STT sa neposiela
+    MIN_SPEECH_RMS = 0.006
 
     def __init__(self, stt: STTEngine | None = None, translator: DeepSeekTranslator | None = None,
                  min_seconds: float | None = None):
@@ -78,8 +80,20 @@ class VoicePipeline:
             res.warnings.append(f"Nahrávka je príliš krátka ({res.duration:.2f} s).")
             emit("warn", res.warnings[-1])
             return res
-        if dsp.peak(audio) < self.SILENCE_PEAK:
+
+        peak = dsp.peak(audio)
+        rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
+        if peak < self.SILENCE_PEAK:
             res.warnings.append("Nahrávka je ticho (skontroluj mikrofón a úroveň vstupu).")
+            emit("warn", res.warnings[-1])
+            return res
+        # Klik alebo šum má vysoký peak, ale nulovú súvislú energiu. Whisper na
+        # tom vyrobí "Ďakujem za pozornosť." a my to zaplatíme (10 s minimum) -
+        # preto sa také audio do STT vôbec neposiela.
+        if rms < self.MIN_SPEECH_RMS:
+            res.warnings.append(
+                f"Zahodené (ticho: rms {rms:.4f} < {self.MIN_SPEECH_RMS:.3f}) - "
+                "do STT sa neposiela, nič sa neplatí")
             emit("warn", res.warnings[-1])
             return res
 
