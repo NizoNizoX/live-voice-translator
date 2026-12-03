@@ -65,6 +65,7 @@ DEFAULT_CONFIG = {
     "talk_out_name": "",
     "talk_out_hostapi": "",
     "talk_voice": "en-US-AndrewNeural",
+    "stt_provider": "auto",   # auto | groq | local
 }
 
 #: ako rýchlo sa reč delí na vety. Kratšie kusy = skorší preklad, ale viac

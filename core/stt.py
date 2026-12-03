@@ -1,11 +1,19 @@
-"""Prepis reči cez Groq Whisper (whisper-large-v3-turbo).
+"""Prepis reči: Groq Whisper (online) alebo lokálny faster-whisper.
 
-Z audia sa robí WAV v pamäti - žiadne dočasné súbory, ktoré by ostali ležať
-na disku pri páde aplikácie.
+Groq free tier má limit 20 požiadaviek za minútu — pri dvoch kanáloch a
+krátkych vetách sa prekročí veľmi ľahko. Preto:
+- token bucket pustí max ~18 požiadaviek/min (spoločný pre oba kanály),
+- na HTTP 429 sa čaká podľa hlavičky `retry-after` a skúša sa znova,
+- v režime `auto` sa po vyčerpaní limitu prepne na lokálny model
+  (faster-whisper na CPU, bez kvót, ale pomalší a menej presný).
+
+Z audia sa robí WAV v pamäti - žiadne dočasné súbory.
 """
 from __future__ import annotations
 
 import io
+import threading
+import time
 import wave
 
 import numpy as np
@@ -17,25 +25,29 @@ from .settings import api_key
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 SUPPORTED_LANGS = {"sk", "en", "de", "cs"}
 SAMPLE_RATE = 16000
+MAX_PER_MINUTE = 18
 
 
 class STTError(RuntimeError):
     pass
 
 
-def to_wav_bytes(audio: np.ndarray, samplerate: int) -> bytes:
-    """float32 mono -> 16 kHz 16-bit PCM WAV v pamäti (formát, ktorý Whisper čaká).
+class RateLimited(STTError):
+    """Limit vyčerpaný - dá sa skúsiť iný backend."""
 
-    Tichý zdroj (Stereo Mix, lacný mikrofón) sa pred odoslaním zosilní na
-    rozumnú úroveň - Whisper inak na tichej nahrávke stráca konce slov.
-    """
-    mono = np.asarray(audio, dtype=np.float32).reshape(-1)
-    mono = resample_fft(mono, samplerate, SAMPLE_RATE)
+
+def _normalise(mono: np.ndarray) -> np.ndarray:
     top = float(np.max(np.abs(mono))) if mono.size else 0.0
     if 0.0005 < top < 0.10:
         mono = mono * min(20.0, 0.5 / top)
-    pcm = np.clip(mono, -1.0, 1.0)
-    pcm16 = (pcm * 32767.0).astype(np.int16)
+    return np.clip(mono, -1.0, 1.0)
+
+
+def to_wav_bytes(audio: np.ndarray, samplerate: int) -> bytes:
+    """float32 mono -> 16 kHz 16-bit PCM WAV v pamäti (formát, ktorý Whisper čaká)."""
+    mono = _normalise(resample_fft(np.asarray(audio, dtype=np.float32).reshape(-1),
+                                   samplerate, SAMPLE_RATE))
+    pcm16 = (mono * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
@@ -45,8 +57,35 @@ def to_wav_bytes(audio: np.ndarray, samplerate: int) -> bytes:
     return buf.getvalue()
 
 
+class TokenBucket:
+    """Limit požiadaviek za minútu, spoločný pre všetky kanály v procese."""
+
+    def __init__(self, per_minute: int = MAX_PER_MINUTE) -> None:
+        self.per_minute = per_minute
+        self._times: list[float] = []
+        self._lock = threading.Lock()
+
+    def acquire(self, timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._times = [t for t in self._times if now - t < 60.0]
+                if len(self._times) < self.per_minute:
+                    self._times.append(now)
+                    return True
+                wait = 60.0 - (now - self._times[0])
+            if time.monotonic() + wait > deadline:
+                return False
+            time.sleep(max(0.05, min(1.0, wait)))
+
+
+BUCKET = TokenBucket()
+
+
 class GroqSTT:
-    def __init__(self, key: str | None = None, model: str = "whisper-large-v3-turbo", timeout: int = 60):
+    def __init__(self, key: str | None = None, model: str = "whisper-large-v3-turbo",
+                 timeout: int = 60) -> None:
         self.key = (key if key is not None else api_key("GROQ_API_KEY")).strip()
         self.model = model
         self.timeout = timeout
@@ -57,23 +96,91 @@ class GroqSTT:
         wav = to_wav_bytes(audio, samplerate)
         if len(wav) <= 44:
             raise STTError("Nahrávka je prázdna.")
+        if not BUCKET.acquire():
+            raise RateLimited("Groq limit 20/min vyčerpaný.")
 
         data = {"model": self.model, "response_format": "text", "temperature": "0"}
         if language in SUPPORTED_LANGS:
             data["language"] = language
 
-        try:
-            res = requests.post(
-                GROQ_URL,
-                headers={"Authorization": f"Bearer {self.key}",
-                         "User-Agent": "live-voice-translator/1.0"},
-                files={"file": ("audio.wav", wav, "audio/wav")},
-                data=data,
-                timeout=self.timeout,
-            )
-        except requests.RequestException as exc:
-            raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
+        for attempt in range(3):
+            try:
+                res = requests.post(
+                    GROQ_URL,
+                    headers={"Authorization": f"Bearer {self.key}",
+                             "User-Agent": "live-voice-translator/1.0"},
+                    files={"file": ("audio.wav", wav, "audio/wav")},
+                    data=data,
+                    timeout=self.timeout,
+                )
+            except requests.RequestException as exc:
+                raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
 
-        if res.status_code != 200:
+            if res.status_code == 200:
+                return res.text.strip()
+            if res.status_code == 429:
+                if attempt == 2:
+                    raise RateLimited("Groq 429: limit vyčerpaný.")
+                header = res.headers.get("retry-after")
+                try:
+                    wait = float(str(header).rstrip("s")) if header else 5.0
+                except ValueError:
+                    wait = 5.0
+                time.sleep(max(1.0, min(wait, 10.0)))
+                continue
             raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
-        return res.text.strip()
+        raise RateLimited("Groq 429: limit vyčerpaný.")
+
+
+class LocalSTT:
+    """faster-whisper na CPU - bez kvót, prvý beh načíta model (~5 s)."""
+
+    _model = None
+    _lock = threading.Lock()
+
+    def __init__(self, size: str = "small", threads: int = 4) -> None:
+        self.size = size
+        self.threads = threads
+
+    def _load(self):
+        from faster_whisper import WhisperModel
+        with LocalSTT._lock:
+            if LocalSTT._model is None:
+                LocalSTT._model = WhisperModel(self.size, device="cpu",
+                                               compute_type="int8", cpu_threads=self.threads)
+            return LocalSTT._model
+
+    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+        model = self._load()
+        samples = _normalise(resample_fft(np.asarray(audio, dtype=np.float32).reshape(-1),
+                                          samplerate, SAMPLE_RATE))
+        if samples.size < SAMPLE_RATE * 0.2:
+            return ""
+        segments, _ = model.transcribe(
+            samples, language=language if language in SUPPORTED_LANGS else None,
+            beam_size=1, vad_filter=True, condition_on_previous_text=False)
+        return " ".join(seg.text.strip() for seg in segments).strip()
+
+
+class STTEngine:
+    """`auto`: Groq, pri 429 lokálny model. `groq` / `local` vynútené."""
+
+    def __init__(self, provider: str = "auto", model_size: str = "small") -> None:
+        self.provider = provider
+        self.groq = GroqSTT()
+        self.local = LocalSTT(model_size) if provider in ("auto", "local") else None
+        self.last_backend = "groq"
+
+    def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk") -> str:
+        if self.provider == "local" and self.local is not None:
+            self.last_backend = "local"
+            return self.local.transcribe(audio, samplerate, language)
+        try:
+            text = self.groq.transcribe(audio, samplerate, language)
+            self.last_backend = "groq"
+            return text
+        except RateLimited:
+            if self.provider == "auto" and self.local is not None:
+                self.last_backend = "local"
+                return self.local.transcribe(audio, samplerate, language)
+            raise

@@ -13,8 +13,8 @@ import numpy as np
 
 from . import dsp
 from . import tts as tts_mod
-from .settings import voice_lang
-from .stt import STTError, GroqSTT
+from .settings import load_config, voice_lang
+from .stt import STTEngine, STTError
 from .translate import DeepSeekTranslator, TranslateError
 from .tts import TTSError
 
@@ -48,9 +48,11 @@ class VoicePipeline:
     #: pod týmto peakom je nahrávka ticho
     SILENCE_PEAK = 0.0015
 
-    def __init__(self, stt: GroqSTT | None = None, translator: DeepSeekTranslator | None = None,
+    def __init__(self, stt: STTEngine | None = None, translator: DeepSeekTranslator | None = None,
                  min_seconds: float | None = None):
-        self.stt = stt or GroqSTT()
+        provider = load_config().get("stt_provider", "auto")
+        self.stt = stt or STTEngine(provider=provider)
+        self._last_backend = "groq"
         self.translator = translator or DeepSeekTranslator()
         if min_seconds is not None:
             self.MIN_SECONDS = float(min_seconds)
@@ -90,6 +92,11 @@ class VoicePipeline:
             res.warnings.append(str(exc))
             return res
         res.t_stt = time.perf_counter() - t0
+        backend = getattr(self.stt, "last_backend", "groq")
+        if backend != self._last_backend:
+            self._last_backend = backend
+            emit("warn", "Groq limit vyčerpaný – prepis beží lokálne (pomalšie, menej presné)."
+                 if backend == "local" else "Prepis späť na Groq.")
         if not res.text or len(res.text.strip()) < 2:
             res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
             emit("warn", res.warnings[-1])
