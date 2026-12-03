@@ -6,13 +6,15 @@ Princíp (každá replika):
               --(vstup Mic2)--> [STT] --preklad--> SK --TTS(SK)--> [audio späť]
               --STT--> čo prvý hovorca naozaj dostal
 
-Porovnáva sa posledný text s pôvodnou replikou. Test nemeria hardvér, ale
-spracovanie: kde sa reč cestou tam a späť pokazí.
+Hodnotí sa dvakrát:
+  1. kontrolór (core.verify) - čísla, dni, mesiace, negácia,
+  2. LLM sudca - či zostal význam (parafráza nie je chyba).
 
-    .venv\\Scripts\\python.exe -E -s tools/dialog_test.py
+    .venv\\Scripts\\python.exe -E -s tools/dialog_test.py --runs 3
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -27,28 +29,107 @@ try:
 except Exception:
     pass
 
+import requests                                               # noqa: E402
+
 from core import tts as TTS                                   # noqa: E402
+from core.context import DialogueContext                       # noqa: E402
 from core.filters import normalise                            # noqa: E402
-from core.stt import STTEngine                                # noqa: E402
+from core.settings import api_key                              # noqa: E402
+from core.stt import RateLimited, STTEngine                   # noqa: E402
 from core.translate import DeepSeekTranslator                 # noqa: E402
+from core.verify import check as verify_check                  # noqa: E402
 
 VOICE_SK = "sk-SK-LukasNeural"
 VOICE_EN = "en-US-AriaNeural"
-
-#: bežný rozhovor dvoch ľudí; strieda sa strana 1 (SK) a strana 2 (EN)
-DIALOG = [
-    ("sk", "Ahoj, počuješ ma dobre?"),
-    ("en", "Hello, I hear you clearly, how are you?"),
-    ("sk", "Dobre, ďakujem. Volám ťa kvôli termínu dodávky."),
-    ("en", "Understood. The delivery is planned for Friday morning."),
-    ("sk", "To je problém, potrebujeme to už vo štvrtok."),
-    ("en", "Thursday is possible, but the price will be five percent higher."),
-    ("sk", "Súhlasím, pošli mi to prosím písomne."),
-    ("en", "I will send you the confirmation within an hour. Goodbye."),
-]
-
 LANG_VOICE = {"sk": VOICE_SK, "en": VOICE_EN}
-LANG_MT = {"sk": "en", "en": "sk"}          # do akého jazyka prekladať
+LANG_MT = {"sk": "en", "en": "sk"}
+
+DIALOGUES = {
+    "bezny": [
+        ("sk", "Ahoj, počuješ ma dobre?"),
+        ("en", "Hello, I hear you clearly, how are you?"),
+        ("sk", "Dobre, ďakujem. Volám ťa kvôli termínu dodávky."),
+        ("en", "Understood. The delivery is planned for Friday morning."),
+        ("sk", "To je problém, potrebujeme to už vo štvrtok."),
+        ("en", "Thursday is possible, but the price will be five percent higher."),
+        ("sk", "Súhlasím, pošli mi to prosím písomne."),
+        ("en", "I will send you the confirmation within an hour. Goodbye."),
+    ],
+    # zámerne ťažšie: čísla, dni, negácia, mená, zámená, krátke odpovede
+    "tvrdsi": [
+        ("sk", "Dobrý deň, tu Novák z firmy Kovostroj."),
+        ("en", "Good morning. We cannot deliver fifty units by the tenth of March."),
+        ("sk", "To je problém, zmluva hovorí o pätnástom marci."),
+        ("en", "I know, but two machines are still broken."),
+        ("sk", "Nemôžeme prijať meškanie, máme pokutu 2000 eur za deň."),
+        ("en", "I understand. We can send thirty units on Friday and the rest on Monday."),
+        ("sk", "Dobre, súhlasím. Pošli to prosím na môj e-mail."),
+        ("en", "No problem. I will confirm it today before five o'clock."),
+    ],
+}
+
+JUDGE_PROMPT = (
+    "Si sudca kvality prekladu v hovorenom dialógu. Porovnaj pôvodnú vetu a vetu, "
+    "ktorá sa vrátila po ceste tam a späť cez dva preklady a dve syntézy.\n"
+    "Odpovedz PRESNE v tvare:\n"
+    "VERDIKT: OK | POSUN | ROZBITÉ\n"
+    "DÔVOD: jedna veta\n"
+    "OK = význam, čísla aj referencia zostali (parafráza je v poriadku).\n"
+    "POSUN = význam sa mierne zmenil alebo sa stratila časť (číslo, meno, zámeno).\n"
+    "ROZBITÉ = iný význam, nezmysel alebo prázdna veta."
+)
+
+
+def judge(orig: str, final: str) -> tuple[str, str]:
+    key = api_key("DEEPSEEK_API_KEY")
+    if not key or not (final or "").strip():
+        return ("ROZBITÉ", "prázdna odpoveď")
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": JUDGE_PROMPT},
+            {"role": "user", "content": f"<povodne>\n{orig}\n</povodne>\n"
+                                        f"<vratilo_sa>\n{final}\n</vratilo_sa>"},
+        ],
+        "temperature": 0.0,
+        "max_tokens": 120,
+    }
+    try:
+        r = requests.post("https://api.deepseek.com/v1/chat/completions",
+                          headers={"Authorization": f"Bearer {key}",
+                                   "Content-Type": "application/json"},
+                          json=payload, timeout=25)
+        text = r.json()["choices"][0]["message"]["content"] or ""
+    except Exception as exc:
+        return ("NEVIEM", str(exc)[:60])
+    verdict = "NEVIEM"
+    for token in ("ROZBITÉ", "POSUN", "OK"):
+        if token in text.upper():
+            verdict = token
+            break
+    reason = ""
+    for line in text.splitlines():
+        if line.upper().startswith("DÔVOD"):
+            reason = line.split(":", 1)[-1].strip()
+    return verdict, reason
+
+
+def stt_safe(stt: STTEngine, audio, sr: int, lang: str, tries: int = 4) -> str:
+    """STT s čakaním na limit: test nemá padať na kvóte Groqu.
+
+    Free tier má 20 požiadaviek za minútu a jedna replika ich spotrebuje tri.
+    Namiesto pádu sa počká, kým sa bucket uvoľní - meria sa kvalita, nie kvóta.
+    """
+    for attempt in range(tries):
+        try:
+            return stt.transcribe(audio, sr, language=lang)
+        except RateLimited as exc:
+            if attempt == tries - 1:
+                raise
+            wait = 5.0 * (attempt + 1)
+            print(f"      (limit STT: {exc} - čakám {wait:.0f} s)")
+            time.sleep(wait)
+    return ""
 
 
 def similarity(a: str, b: str) -> float:
@@ -56,97 +137,106 @@ def similarity(a: str, b: str) -> float:
 
 
 def one_direction(stt: STTEngine, mt: DeepSeekTranslator, text: str, src: str,
-                  res: dict) -> str:
-    """Replika prejde kanálom k protistrane a jej odpoveďou späť.
-
-    Vracia text, ktorý na konci dostane pôvodný hovorca.
-    """
+                  res: dict, ctx: DialogueContext | None = None) -> str:
+    """Replika prejde k protistrane a späť; vráti text, ktorý dostane hovorca."""
     tgt = LANG_MT[src]
     t0 = time.perf_counter()
-    mp3 = TTS.synthesize(text, LANG_VOICE[src])        # „čo prišlo do Mic1"
+    mp3 = TTS.synthesize(text, LANG_VOICE[src])          # „čo prišlo do Mic1"
     audio, sr = TTS.decode(mp3)
     res["t_tts_in"] = round(time.perf_counter() - t0, 2)
 
-    t0 = time.perf_counter()
-    heard = stt.transcribe(audio, sr, language=src)     # STT strany 1
-    res["t_stt1"] = round(time.perf_counter() - t0, 2)
+    heard = stt_safe(stt, audio, sr, src)                # STT strany 1
     res["stt1"] = heard
 
-    t0 = time.perf_counter()
-    res["mt1"] = mt.translate(heard, src, tgt)          # preklad k protistrane
-    res["t_mt1"] = round(time.perf_counter() - t0, 2)
+    if ctx is not None:
+        ctx.add(src, heard)                              # originálny prepis do pamäti
 
-    t0 = time.perf_counter()
-    mp3b = TTS.synthesize(res["mt1"], LANG_VOICE[tgt])  # „čo sa prehrá strane 2"
+    history = ctx.history() if ctx is not None else ""
+    res["mt1"] = mt.translate(heard, src, tgt, history=history)
+
+    mp3b = TTS.synthesize(res["mt1"], LANG_VOICE[tgt])   # „čo sa prehrá strane 2"
     audio2, sr2 = TTS.decode(mp3b)
-    res["t_tts2"] = round(time.perf_counter() - t0, 2)
 
-    t0 = time.perf_counter()
-    heard2 = stt.transcribe(audio2, sr2, language=tgt)  # STT protistrany
-    res["t_stt2"] = round(time.perf_counter() - t0, 2)
+    heard2 = stt_safe(stt, audio2, sr2, tgt)             # STT protistrany
     res["stt2"] = heard2
 
-    t0 = time.perf_counter()
-    res["mt2"] = mt.translate(heard2, tgt, src)          # preklad späť
-    res["t_mt2"] = round(time.perf_counter() - t0, 2)
+    res["mt2"] = mt.translate(heard2, tgt, src,
+                              history=ctx.history() if ctx is not None else "")
 
-    t0 = time.perf_counter()
     mp3c = TTS.synthesize(res["mt2"], LANG_VOICE[src])   # prehratie hovorcovi
     audio3, sr3 = TTS.decode(mp3c)
-    res["t_tts3"] = round(time.perf_counter() - t0, 2)
 
-    t0 = time.perf_counter()
-    res["final"] = stt.transcribe(audio3, sr3, language=src)  # čo naozaj počuje
-    res["t_stt3"] = round(time.perf_counter() - t0, 2)
+    res["final"] = stt_safe(stt, audio3, sr3, src)
     return res["final"]
 
 
-def verdict(sim: float) -> str:
-    if sim >= 0.92:
-        return "OK"
-    if sim >= 0.55:
-        return "odchýlka"
-    return "ROZBITÉ"
+def run_dialogue(name: str, turns, runs: int) -> list[dict]:
+    # limit berieme z konfigurácie: platený Developer tier má 400/min, takže
+    # test nemá dôvod čakať; čakanie ostáva len ako záchranná brzda pri 429
+    from core.settings import load_config
+    limit = int(load_config().get("stt_max_per_minute", 120))
+    stt = STTEngine(provider="groq", max_per_minute=limit)
+    mt = DeepSeekTranslator()
+    out: list[dict] = []
+    for run in range(1, runs + 1):
+        ctx = DialogueContext()
+        print(f"\n### {name} — beh {run}/{runs}")
+        for i, (lang, text) in enumerate(turns, 1):
+            res: dict = {}
+            final = one_direction(stt, mt, text, lang, res, ctx=ctx)
+            sim = similarity(text, final)
+            v, reason = judge(text, final)
+            # round-trip sa vracia do TOHO ISTÉHO jazyka, preto sa dni a mesiace
+            # musia porovnávať v pôvodnom jazyku, nie v cieľovom
+            losses = verify_check(text, final, lang, lang)
+            # strata, ktorú vidí kontrolór, je tvrdá chyba aj keď sudca povie OK
+            if losses and v == "OK":
+                v, reason = "POSUN", "kontrolór: " + ", ".join(losses)
+            row = {"dialogue": name, "run": run, "i": i, "lang": lang, "orig": text,
+                   "similarity": round(sim, 3), "judge": v, "reason": reason,
+                   "losses": losses, **res}
+            out.append(row)
+            mark = {"OK": "ok ", "POSUN": "posun", "ROZBITÉ": "ROZBITÉ"}.get(v, v)
+            print(f" {i}. [{lang.upper()}] {text}")
+            print(f"    -> {final}")
+            print(f"    {mark} | zhoda {sim:.0%} | straty: {losses or '—'} | {reason}")
+    return out
 
 
 def main() -> int:
-    stt = STTEngine(provider="groq")
-    mt = DeepSeekTranslator()
-    rows = []
-    t_start = time.perf_counter()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dialogue", default="both", choices=["both", *DIALOGUES])
+    ap.add_argument("--runs", type=int, default=2)
+    ap.add_argument("--out", default="dialog_test_result.json")
+    args = ap.parse_args()
 
-    print(f"dialóg: {len(DIALOG)} replík, smery sk<->en\n")
-    for i, (lang, text) in enumerate(DIALOG, 1):
-        res: dict = {}
-        final = one_direction(stt, mt, text, lang, res)
-        sim = similarity(text, final)
-        rows.append({"i": i, "lang": lang, "orig": text, **res,
-                     "similarity": round(sim, 3), "verdict": verdict(sim)})
-        print(f"{i}. [{lang.upper()}] {text}")
-        print(f"   STT1   : {res.get('stt1', '')}")
-        print(f"   preklad: {res.get('mt1', '')}")
-        print(f"   STT2   : {res.get('stt2', '')}")
-        print(f"   späť   : {res.get('mt2', '')}")
-        print(f"   STT3   : {final}")
-        print(f"   -> zhoda {sim:.0%}  {verdict(sim)}\n")
+    names = list(DIALOGUES) if args.dialogue == "both" else [args.dialogue]
+    t0 = time.perf_counter()
+    rows: list[dict] = []
+    for name in names:
+        rows += run_dialogue(name, DIALOGUES[name], args.runs)
+    spent = time.perf_counter() - t0
 
-    spent = time.perf_counter() - t_start
-    ok = sum(1 for r in rows if r["verdict"] == "OK")
-    drift = sum(1 for r in rows if r["verdict"] == "odchýlka")
-    broken = sum(1 for r in rows if r["verdict"] == "ROZBITÉ")
-    worst = sorted(rows, key=lambda r: r["similarity"])[:3]
+    total = len(rows)
+    ok = sum(1 for r in rows if r["judge"] == "OK")
+    drift = sum(1 for r in rows if r["judge"] == "POSUN")
+    broken = total - ok - drift
+    with_loss = [r for r in rows if r["losses"]]
 
-    print("=" * 60)
-    print(f"repliky: {len(rows)} | OK {ok} | odchýlka {drift} | rozbité {broken}")
-    print(f"čas: {spent:.0f} s, priemer na repliku {spent/len(rows):.1f} s")
-    print("najhoršie:")
-    for r in worst:
-        print(f"  {r['i']}. ({r['similarity']:.0%}) {r['orig']}  ->  {r['final']}")
-
-    out = ROOT / "dialog_test_result.json"
-    out.write_text(json.dumps({"rows": rows, "seconds": round(spent, 1)},
-                              ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"výsledok: {out.name}")
+    print("\n" + "=" * 64)
+    print(f"výpovedí: {total} | OK {ok} | posun {drift} | rozbité {broken} "
+          f"| so stratou {len(with_loss)}")
+    print(f"čas: {spent:.0f} s")
+    if with_loss:
+        print("straty:")
+        for r in with_loss:
+            print(f"  {r['dialogue']}/{r['run']}.{r['i']}: {', '.join(r['losses'])}")
+            print(f"     {r['orig']}")
+            print(f"     -> {r['final']}")
+    (ROOT / args.out).write_text(
+        json.dumps({"rows": rows, "seconds": round(spent, 1)}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    print(f"výsledok: {args.out}")
     return 0
 
 

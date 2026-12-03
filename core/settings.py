@@ -68,7 +68,8 @@ DEFAULT_CONFIG = {
     "stt_provider": "auto",
     "translator_backend": "deepseek",           # deepseek (0,57 s) | gemini (2,0 s)
     "translator_model": "gemini-4-hydrogen",
-    "stt_max_per_minute": 18,  # free tier 20 RPM; Developer plan zvládne 120+
+    "glossary": {},                             # {"Kovostroj": "Kovostroj", "zmluva": "contract"}
+    "stt_max_per_minute": 120,  # platený Developer tier (400/min); free tier 20/min
     "stt_filter_hallucinations": True,
     # kanál 1 (typicky mikrofón -> kábel) a kanál 2 (loopback -> slúchadlá);
     # hodnoty: názov zariadenia (loopback) alebo [názov, hostAPI]

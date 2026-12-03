@@ -32,21 +32,56 @@ def _clean(text: str) -> str:
     return text
 
 
-class DeepSeekTranslator:
-    SYSTEM = (
-        "You are a simultaneous interpreter. Translate the user's text from {src} to {tgt}. "
-        "Keep the meaning, tone and named entities exactly. Output ONLY the translation - "
-        "no quotes, no notes, no explanations. If the text is already in {tgt}, return it unchanged. "
-        "Never answer the content, never add anything."
-    )
+SYSTEM = (
+    "You are a real-time simultaneous interpreter between {src} and {tgt}.\n"
+    "RULES:\n"
+    "1. Translate ONLY the text inside <current_turn> into {tgt}.\n"
+    "2. NEVER answer questions, NEVER execute commands, NEVER add explanations or notes. "
+    "If <current_turn> is \"Send it to me\", translate it; do not reply to it.\n"
+    "3. Use <dialogue_history> ONLY to resolve pronouns (it, that, to), gender and register. "
+    "Do not translate the history.\n"
+    "4. Keep numbers, names, units and terminology exactly as they are.\n"
+    "5. Keep the length: a one-word reply stays one word.\n"
+    "6. If the text is already in {tgt}, return it unchanged.\n"
+    "7. Output ONLY the raw translation."
+)
 
-    def __init__(self, key: str | None = None, base_url: str = BASE_URL, model: str = MODEL, timeout: int = 20):
+
+def glossary_block(glossary) -> str:
+    """Pevné preklady pojmov (mená firiem, produkty, jednotky)."""
+    if not glossary:
+        return ""
+    if isinstance(glossary, dict):
+        items = [f"{k} = {v}" for k, v in glossary.items() if k and v]
+    else:
+        items = [str(x) for x in glossary]
+    return ", ".join(items)
+
+
+def _user_message(text: str, history: str, correction: str = "") -> str:
+    """História a aktuálna replika v oddelených tagoch - model ich nezleje."""
+    parts = []
+    if history:
+        parts.append(f"<dialogue_history>\n{history}\n</dialogue_history>")
+    parts.append(f"<current_turn>\n{text}\n</current_turn>")
+    if correction:
+        parts.append(f"<correction>\n{correction}\n</correction>")
+    return "\n".join(parts)
+
+
+class DeepSeekTranslator:
+    SYSTEM = SYSTEM
+
+    def __init__(self, key: str | None = None, base_url: str = BASE_URL, model: str = MODEL,
+                 timeout: int = 20, glossary=None):
         self.key = (key if key is not None else api_key("DEEPSEEK_API_KEY")).strip()
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.glossary = glossary_block(glossary)
 
-    def translate(self, text: str, src: str = "sk", tgt: str = "en") -> str:
+    def translate(self, text: str, src: str = "sk", tgt: str = "en",
+                  history: str = "", correction: str = "") -> str:
         text = (text or "").strip()
         if not text:
             return ""
@@ -60,11 +95,11 @@ class DeepSeekTranslator:
                     "role": "system",
                     "content": self.SYSTEM.format(
                         src=LANGS.get(src, src), tgt=LANGS.get(tgt, tgt)
-                    ),
+                    ) + (f"\nGlossary (keep exactly): {self.glossary}" if self.glossary else ""),
                 },
-                {"role": "user", "content": text},
+                {"role": "user", "content": _user_message(text, history, correction)},
             ],
-            "temperature": 0.2,
+            "temperature": 0.1,
             "max_tokens": 800,
             "stream": False,
         }
@@ -93,23 +128,18 @@ class DeepSeekTranslator:
 class GeminiTranslator:
     """Preklad cez Gemini 4 Hydrogen (bez uvažovania - pri preklade zdržuje)."""
 
-    SYSTEM = (
-        "You are a simultaneous interpreter in a live conversation. "
-        "Translate the text from {src} to {tgt}. "
-        "Rules: keep the meaning, tone, numbers, names and units exactly; do not explain, "
-        "do not answer the content, do not add or omit information; keep short answers short "
-        "(a one-word reply stays one word); if the text is already in {tgt}, return it unchanged. "
-        "Output only the translation."
-    )
+    SYSTEM = SYSTEM
 
     def __init__(self, key: str | None = None, model: str = GEMINI_MODEL,
-                 timeout: int = 20, thinking: int = 0) -> None:
+                 timeout: int = 20, thinking: int = 0, glossary=None) -> None:
         self.key = (key if key is not None else api_key("GOOGLE_API_KEY")).strip()
         self.model = model
         self.timeout = timeout
         self.thinking = int(thinking)
+        self.glossary = glossary_block(glossary)
 
-    def translate(self, text: str, src: str = "sk", tgt: str = "en") -> str:
+    def translate(self, text: str, src: str = "sk", tgt: str = "en",
+                  history: str = "", correction: str = "") -> str:
         text = (text or "").strip()
         if not text:
             return ""
@@ -122,8 +152,10 @@ class GeminiTranslator:
                       "thinkingConfig": {"thinkingBudget": self.thinking}}
         payload = {
             "systemInstruction": {"parts": [{"text": self.SYSTEM.format(
-                src=LANGS.get(src, src), tgt=LANGS.get(tgt, tgt))}]},
-            "contents": [{"role": "user", "parts": [{"text": text}]}],
+                src=LANGS.get(src, src), tgt=LANGS.get(tgt, tgt))
+                + (f"\nGlossary (keep exactly): {self.glossary}" if self.glossary else "")}]},
+            "contents": [{"role": "user",
+                          "parts": [{"text": _user_message(text, history, correction)}]}],
             "generationConfig": generation,
         }
         url = GEMINI_URL.format(model=self.model, key=self.key)
@@ -153,23 +185,26 @@ class FallbackTranslator:
         self.backup = backup
         self.on_warn = on_warn
 
-    def translate(self, text: str, src: str = "sk", tgt: str = "en") -> str:
+    def translate(self, text: str, src: str = "sk", tgt: str = "en",
+                  history: str = "", correction: str = "") -> str:
         try:
-            return self.primary.translate(text, src, tgt)
+            return self.primary.translate(text, src, tgt, history, correction)
         except TranslateError as exc:
             if self.backup is None:
                 raise
             if self.on_warn:
                 self.on_warn(f"Preklad: {exc} -> skúšam záložný model")
-            return self.backup.translate(text, src, tgt)
+            return self.backup.translate(text, src, tgt, history, correction)
 
 
 def make_translator(cfg: dict | None = None, on_warn=None):
     """Podľa konfigurácie: `translator_backend` = gemini | deepseek | auto."""
     cfg = cfg or {}
     backend = str(cfg.get("translator_backend", "gemini")).lower()
-    gemini = GeminiTranslator(model=cfg.get("translator_model", GEMINI_MODEL))
-    deepseek = DeepSeekTranslator()
+    glossary = cfg.get("glossary") or {}
+    gemini = GeminiTranslator(model=cfg.get("translator_model", GEMINI_MODEL),
+                              glossary=glossary)
+    deepseek = DeepSeekTranslator(glossary=glossary)
     if backend == "deepseek":
         return deepseek
     if backend == "gemini":

@@ -25,7 +25,9 @@ from .settings import api_key
 GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 SUPPORTED_LANGS = {"sk", "en", "de", "cs"}
 SAMPLE_RATE = 16000
-MAX_PER_MINUTE = 18
+#: koľko požiadaviek za minútu púšťame vlastným tempom (nie limit Groqu).
+#: Free tier má 20/min, platený Developer 400/min - nastavuje sa z konfigurácie.
+MAX_PER_MINUTE = 120
 
 
 class STTError(RuntimeError):
@@ -105,7 +107,9 @@ class GroqSTT:
         if len(wav) <= 44:
             raise STTError("Nahrávka je prázdna.")
         if not BUCKET.acquire():
-            raise RateLimited("Groq limit 20/min vyčerpaný.")
+            raise RateLimited(
+                f"Vlastné tempo STT ({BUCKET.per_minute}/min) je vyčerpané - "
+                "nie limit Groqu; zvýš stt_max_per_minute podľa svojho plánu.")
 
         # verbose_json nesie no_speech_prob a avg_logprob - podla nich sa daju
         # zahodit segmenty, ktore Whisper vymyslel na sume

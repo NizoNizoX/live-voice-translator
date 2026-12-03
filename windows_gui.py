@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import devices as dev_mod                     # noqa: E402
 from core import loopback as lb_mod
+from core.context import DialogueContext
 from core.echo import EchoGuard, RepeatGuard
 from core.playback import PlaybackQueue                     # noqa: E402
 from core.dsp import StreamingResampler, resample_fft                       # noqa: E402
@@ -97,6 +98,7 @@ class ChannelRunner:
         self.playback: PlaybackQueue | None = None
         self.echo: EchoGuard | None = None
         self.repeats: RepeatGuard | None = None
+        self.context: DialogueContext | None = None
 
         self.listener: Listener | None = None
         self.thread: threading.Thread | None = None
@@ -252,7 +254,8 @@ class ChannelRunner:
                     out_index,
                     emit=lambda stage, text: self.emit(("stage", self.name, stage, text)),
                     on_play=on_play, playback=self.playback,
-                    echo=self.echo, channel=self.name, repeats=self.repeats)
+                    echo=self.echo, channel=self.name, repeats=self.repeats,
+                    context=self.context)
             except Exception as exc:
                 res = Result()
                 res.warnings.append(f"Chyba: {exc}")
@@ -350,6 +353,7 @@ class MainWindow(QMainWindow):
         self.cfg = load_config()
         self.echo_guard = EchoGuard()
         self.repeat_guard = RepeatGuard()
+        self.dialogue = DialogueContext()
         self.pipeline = VoicePipeline()
         self.runners: dict[str, ChannelRunner] = {}
         self.ui: dict[str, dict] = {}
@@ -441,6 +445,7 @@ class MainWindow(QMainWindow):
             # jeden guard pre oba kanály: kanál 2 prehrá, kanál 1 to nesmie prekladať
             runner.echo = self.echo_guard
             runner.repeats = self.repeat_guard
+            runner.context = self.dialogue
 
             # zariadenie sa ukladá len pri zmene comba zariadenia; zmena jazyka
             # alebo hlasu nesmie prepísať uložený (napr. práve odpojený) mikrofón
