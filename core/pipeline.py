@@ -66,7 +66,8 @@ class VoicePipeline:
                 out_device: int | None, bypass: bool = False, emit: Emit | None = None,
                 gain: float = 1.0, play_audio: bool = True,
                 on_play: Callable[[float], None] | None = None,
-                playback=None) -> Result:
+                playback=None, echo=None, channel: str = "",
+                repeats=None) -> Result:
         emit = emit or _noop
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         res = Result()
@@ -119,6 +120,20 @@ class VoicePipeline:
             res.warnings.append("Reč nebola rozpoznaná (žiadny text).")
             emit("warn", res.warnings[-1])
             return res
+        # ozvena vlastného prehratia: kanál 2 hovorí do slúchadiel, ktorých
+        # mikrofón počúva kanál 1 - bez tejto kontroly sa appka prekladá sama
+        if echo is not None and echo.is_echo(channel, res.text):
+            res.warnings.append(f"Zahodené (ozvena vlastného prekladu): „{res.text[:40]}\"")
+            emit("warn", res.warnings[-1])
+            res.text = ""
+            return res
+
+        if repeats is not None and repeats.is_repeat(channel, res.text):
+            res.warnings.append(f"Zahodené (tá istá fráza dookola): „{res.text[:40]}\"")
+            emit("warn", res.warnings[-1])
+            res.text = ""
+            return res
+
         if self.filter_hallucinations:
             peak = dsp.peak(audio)
             rms = float(np.sqrt(np.mean(np.square(audio)))) if audio.size else 0.0
@@ -153,6 +168,8 @@ class VoicePipeline:
         try:
             # najprv syntéza, potom prehratie: `on_play` dostane presnú dĺžku,
             # aby sa dalo pozastaviť počúvanie len na čas prehrávania
+            if echo is not None:
+                echo.register(channel, res.translation)
             mp3 = tts_mod.synthesize(res.translation, voice)
             samples, sr = tts_mod.decode(mp3)
             duration = len(samples) / float(sr) if sr else 0.0
