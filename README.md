@@ -76,6 +76,31 @@ selftest.py         end-to-end test bez mikrofónu
 tools/gui_smoke.py  dymový test GUI
 ```
 
+## Dva smery prekladu
+
+Appka má dva režimy; prepínaš ich hore v okne.
+
+| režim | kto hovorí | vstup | výstup | kde to počuješ |
+|---|---|---|---|---|
+| **PTT** (SK→EN) | ty | mikrofón headsetu | `CABLE Input` → Teams mikrofón | protistrana v hovore |
+| **Počúvam hovor** (EN→SK) | protistrana | `CABLE Output` (alebo `Stereo Mix`) | slúchadlá | ty |
+
+### Ako to zapojiť do Teams
+
+**Smerom do hovoru (ty hovoríš po slovensky):**
+1. Teams → Nastavenia → Zariadenia → **Mikrofón = `CABLE Output (VB-Audio Virtual Cable)`**
+2. V appke režim PTT, výstup `CABLE Input`, drž Space a hovor.
+
+**Smerom k tebe (protistrana hovorí po anglicky):**
+1. Teams → Nastavenia → Zariadenia → **Reproduktor = `CABLE Input (VB-Audio Virtual Cable)`**
+2. V appke režim *Počúvam hovor*, vstup `CABLE Output`, výstup slúchadlá → **Začať počúvať**.
+
+> **Pozor na jednu vec:** VB-CABLE je jeden kábel, takže oba smery naraz nejdú —
+> čo appka napíše do `CABLE Input`, to Teams číta z `CABLE Output`, a keby tam
+> zároveň posielal aj Teams, zvuky sa zmiešajú. Pre súčasné obojsmerné použitie
+> treba druhý kábel (VB-CABLE A+B alebo VoiceMeeter) alebo nechať protistranu
+> hrať do slúchadiel a appku počúvať cez `Stereo Mix`.
+
 ## Obmedzenia, ktoré treba poznať
 
 - **Smerovanie do Teams** vyžaduje nainštalovaný virtuálny audio kábel (napr. VB-CABLE):

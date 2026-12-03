@@ -53,6 +53,12 @@ DEFAULT_CONFIG = {
     "bypass": False,
     "global_hotkey": False,
     "sample_rate": 16000,
+    # režim počúvania protistrany (hovor -> ty)
+    "mode": "ptt",                  # "ptt" alebo "listen"
+    "listen_input_name": "",
+    "listen_input_hostapi": "",
+    "listen_lang": "en",
+    "listen_voice": "sk-SK-LukasNeural",
 }
 
 
