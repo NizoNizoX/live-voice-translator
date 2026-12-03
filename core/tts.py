@@ -79,14 +79,19 @@ def _fit_rate(samples: np.ndarray, samplerate: int, device: int | None) -> tuple
 
 
 def play(data: np.ndarray, samplerate: int, device: int | None, gain: float = 1.0) -> float:
-    """Prehratie na konkrétne zariadenie; vráti trvanie v sekundách."""
+    """Prehratie na konkrétne zariadenie; vráti trvanie v sekundách.
+
+    Každé prehratie má vlastný OutputStream. `sd.play()` je globálny stav
+    (jedno prehrávanie v procese) a pri dvoch kanáloch naraz padal.
+    """
     samples = np.asarray(data, dtype=np.float32).reshape(-1)
     if gain != 1.0:
         samples = np.clip(samples * float(gain), -1.0, 1.0)
     samples, samplerate = _fit_rate(samples, samplerate, device)
     try:
-        sd.play(samples, samplerate=samplerate, device=device)
-        sd.wait()
+        with sd.OutputStream(device=device, samplerate=samplerate, channels=1,
+                             dtype="float32") as out:
+            out.write(np.ascontiguousarray(samples.reshape(-1, 1), dtype=np.float32))
     except Exception as exc:
         raise TTSError(f"Prehratie na zariadenie {device} zlyhalo: {exc}") from exc
     return len(samples) / float(samplerate) if samplerate else 0.0
