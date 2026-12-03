@@ -32,6 +32,17 @@ class Device:
         return f"{self.name}  [{self.hostapi}]"
 
 
+#: poradie host API pri zhode názvu zariadenia.
+#: Vstup: na tomto stroji sníma Bluetooth headset LEN cez WASAPI - MME aj
+#: DirectSound vracajú presné nuly (overené meraním úrovní počas reči).
+#: Výstup: WASAPI má najnižšiu latenciu; ak neprijme frekvenciu, náš kód
+#: prevzorkuje, takže je bezpečný aj tam.
+HOST_PREF = {
+    "input": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
+    "output": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
+}
+
+
 def _hostapi_name(index: int) -> str:
     try:
         return sd.query_hostapis(index)["name"]
@@ -82,11 +93,17 @@ def find(devices: list[Device], name: str, hostapi: str = "") -> Device | None:
         for d in same_name:
             if d.hostapi == hostapi:
                 return d
-    # preferuj WASAPI (najlepšia latencia), inak prvé
-    for d in same_name:
-        if d.hostapi.upper().startswith("WASAPI"):
-            return d
+    kind = "input" if same_name[0].is_input else "output"
+    for wanted in HOST_PREF[kind]:
+        for d in same_name:
+            if d.hostapi == wanted:
+                return d
     return same_name[0]
+
+
+def alternatives(devices: list[Device], name: str, hostapi: str = "") -> list[Device]:
+    """Rovnaké zariadenie cez iné host API - sem siahnuť, keď jedno dáva ticho."""
+    return [d for d in devices if d.name == name and d.hostapi != hostapi]
 
 
 def pick(devices: list[Device], name: str, hostapi: str = "") -> Device | None:

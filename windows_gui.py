@@ -484,6 +484,17 @@ class MainWindow(QMainWindow):
             self.recorder.close()
         self._save_prefs()
 
+    def _suggest_input_alternatives(self) -> None:
+        """Keď vstup dáva ticho, ponúkni ten istý mikrofón cez iné host API."""
+        data = self.in_combo.currentData()
+        if not data:
+            return
+        name, hostapi = data
+        alts = dev_mod.alternatives(dev_mod.inputs(), name, hostapi)
+        if alts:
+            self.log("Ticho z tohto vstupu – skús to isté zariadenie cez: "
+                     + ", ".join(d.hostapi for d in alts), "#f5b455")
+
     # ---------------------------------------------------------- výsledok
     def _on_event(self, stage: str, text: str) -> None:
         if stage == "stt":
@@ -500,6 +511,8 @@ class MainWindow(QMainWindow):
     def _on_result(self, result: Result) -> None:
         self.state = "idle"
         if result.warnings and not result.translation and not result.bypassed:
+            if any("ticho" in w.lower() for w in result.warnings):
+                self._suggest_input_alternatives()
             self.sig_status.emit(result.warnings[-1][:120], "#f5b455")
             return
         if result.bypassed:
