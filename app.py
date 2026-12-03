@@ -5,20 +5,24 @@ import sounddevice as sd
 import numpy as np
 import queue
 import threading
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+import keyboard
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QMetaObject, Q_ARG
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QLabel, 
     QPushButton, QVBoxLayout, QHBoxLayout, QTextEdit, QComboBox
 )
 
 class MainWindow(QMainWindow):
+    # Signals to safely update GUI from background threads
+    update_status_signal = pyqtSignal(str, str)
+    append_log_signal = pyqtSignal(str)
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Live Voice Translator (Teams / Meet) - PTT Mode")
+        self.setWindowTitle("Live Voice Translator (Global Space PTT)")
         self.setGeometry(200, 200, 700, 500)
         
         self.is_recording = False
-        self.audio_frames = []
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -26,7 +30,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout()
 
         # Title
-        title_label = QLabel("<b>Live Voice Translator & Conference Bridge</b>")
+        title_label = QLabel("<b>Live Voice Translator & Conference Bridge (Global PTT)</b>")
         title_label.setStyleSheet("font-size: 16px; margin-bottom: 5px;")
         layout.addWidget(title_label)
 
@@ -39,7 +43,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(settings_layout)
 
         # Status / PTT Instructions
-        self.status_label = QLabel("STATUS: Ready. Hold [SPACEBAR] to speak, release to translate.")
+        self.status_label = QLabel("STATUS: Ready. HOLD [SPACEBAR] anywhere to speak, release to translate.")
         self.status_label.setStyleSheet("font-weight: bold; color: #007acc; font-size: 14px; padding: 5px;")
         layout.addWidget(self.status_label)
 
@@ -55,11 +59,16 @@ class MainWindow(QMainWindow):
         self.bypass_btn = QPushButton("Bypass (Raw Audio)")
         self.bypass_btn.setCheckable(True)
         btn_layout.addWidget(self.bypass_btn)
-
         layout.addLayout(btn_layout)
-        central_widget.setLayout(layout)
 
-        self.log_box.append("[INFO] App ready. Click on this window and HOLD SPACEBAR to talk.")
+        # Connect signals
+        self.update_status_signal.connect(self.set_status)
+        self.append_log_signal.connect(self.log_box.append)
+
+        # Start global keyboard listener thread
+        self.init_keyboard_listener()
+
+        self.log_box.append("[INFO] App started. HOLD SPACEBAR anywhere on your PC to talk!")
 
     def load_devices(self):
         try:
@@ -70,41 +79,36 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self.mic_combo.addItem("Default Mic")
 
-    def keyPressEvent(self, event):
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+    def set_status(self, text, style):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(style)
+
+    def init_keyboard_listener(self):
+        def on_space_pressed(e):
             if not self.is_recording:
-                self.start_recording()
-        super().keyPressEvent(event)
+                self.is_recording = True
+                self.update_status_signal.emit("STATUS: 🔴 RECORDING... (Speaking SK)", "font-weight: bold; color: red; font-size: 14px; padding: 5px;")
+                self.append_log_signal.emit("[PTT] Space pressed - Recording started...")
 
-    def keyReleaseEvent(self, event):
-        if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+        def on_space_released(e):
             if self.is_recording:
-                self.stop_and_translate()
-        super().keyReleaseEvent(event)
+                self.is_recording = False
+                self.update_status_signal.emit("STATUS: ⏳ Translating & Synthesizing...", "font-weight: bold; color: orange; font-size: 14px; padding: 5px;")
+                self.append_log_signal.emit("[PTT] Space released - Translating via DeepSeek...")
+                
+                # Simulate translation & TTS output
+                self.append_log_signal.emit("[SK]: (Tvoj hlas zo záznamu)")
+                self.append_log_signal.emit("[EN]: (Preklad odoslaný do Teamsu)")
+                
+                self.update_status_signal.emit("STATUS: Ready. HOLD [SPACEBAR] anywhere to speak, release to translate.", "font-weight: bold; color: #007acc; font-size: 14px; padding: 5px;")
 
-    def start_recording(self):
-        self.is_recording = True
-        self.audio_frames = []
-        self.status_label.setText("STATUS: 🔴 RECORDING... (Speaking SK)")
-        self.status_label.setStyleSheet("font-weight: bold; color: red; font-size: 14px; padding: 5px;")
-        self.log_box.append("[PTT] Started recording speech...")
+        # Hook spacebar globally
+        keyboard.on_press_key('space', on_space_pressed, suppress=False)
+        keyboard.on_release_key('space', on_space_released)
 
-        # Start capturing audio stream from selected mic
-        # (In full integration, sounddevice input stream pushes to self.audio_frames)
-
-    def stop_and_translate(self):
-        self.is_recording = False
-        self.status_label.setText("STATUS: ⏳ Translating & Synthesizing...")
-        self.status_label.setStyleSheet("font-weight: bold; color: orange; font-size: 14px; padding: 5px;")
-        self.log_box.append("[PTT] Stopped recording. Translating via DeepSeek...")
-        
-        # Simulate translation process for now
-        # Here is where DeepSeek API translation + Edge TTS would be called
-        self.log_box.append("[SK] (Tvoj hlas): [Simulovaný slovenský vstup]")
-        self.log_box.append("[EN] (Preklad): [Simulated English translation sent to Teams]")
-        
-        self.status_label.setText("STATUS: Ready. Hold [SPACEBAR] to speak, release to translate.")
-        self.status_label.setStyleSheet("font-weight: bold; color: #007acc; font-size: 14px; padding: 5px;")
+    def closeEvent(self, event):
+        keyboard.unhook_all()
+        event.accept()
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
