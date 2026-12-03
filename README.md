@@ -1,7 +1,12 @@
 # Live Voice Translator
 
-Windows appka, ktorá prekladá **oba smery hovoru súčasne** — bez tlačidiel na štart:
-počúva, rozpozná reč, preloží a prehrá. Jediné tlačidlo prepína „prekladám" / „len presúvam zvuk".
+Windows appka na **obojsmerné simultánne tlmočenie** (*full-duplex speech-to-speech
+translation*) — prekladá oba smery hovoru súčasne, bez tlačidiel na štart: počúva,
+rozpozná reč, preloží a prehrá. Jediné tlačidlo prepína „prekladám" / „len presúvam zvuk".
+
+> Terminológia: audio cesty sú oddelené (full-duplex), ale spracovanie je sériové —
+> keď jeden kanál prehráva preklad, druhý sa radí za ním. Presnejšie je teda
+> **quasi-simultánne obojsmerné tlmočenie** s oneskorením ~2 s.
 
 ```
 Kanál 1:  mikrofón (SK) ──────────► Groq Whisper ► DeepSeek ► Edge TTS ─► CABLE Input ─► Teams počuje anglicky
