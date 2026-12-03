@@ -69,7 +69,9 @@ class Listener:
         self._silence = 0.0
         self._speaking = False
         self._noise = floor_floor
-        self._noise_rms = floor_floor
+        # RMS má vlastný prah; s floor_floor (0,006) bol počiatočný RMS prah
+        # o 50 % vyšší a prvé vety po štarte sa zahadzovali, kým sa dno adaptovalo
+        self._noise_rms = floor_rms
 
     # --- ovládanie
     def stop(self) -> None:
@@ -126,6 +128,7 @@ class Listener:
             self._buffer.clear()
             self._speaking = False
             self._speech_len = 0.0
+            self._silence = 0.0
             self.state = "paused"
             if on_level:
                 on_level(peak, "paused")

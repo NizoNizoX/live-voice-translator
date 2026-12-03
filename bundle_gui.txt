@@ -1,0 +1,650 @@
+===== FILE: windows_gui.py (649 lines) =====
+   1| """Live Voice Translator - dva paralelné kanály, bez tlačidiel na štart.
+   2| 
+   3| Každý kanál je dvojica (vstup -> preklad -> výstup) a beží stále:
+   4| počúva vstup, delí reč na vety, prekladá a prehráva do výstupu.
+   5| 
+   6| Kanál 1 (typicky): mikrofón (SK)        -> CABLE Input   (protistrana počuje po anglicky)
+   7| Kanál 2 (typicky): loopback repro (EN)  -> slúchadlá     (ty počuješ po slovensky)
+   8| 
+   9| Jediné tlačidlo prepína oba kanály do režimu „neprekladaj, len presúvaj":
+  10| zvuk ide z vstupu na výstup bez rozpoznávania a bez syntézy.
+  11| 
+  12| Loopback (WASAPI) číta to, čo zariadenie prehráva - netreba druhý virtuálny kábel.
+  13| """
+  14| from __future__ import annotations
+  15| 
+  16| import queue
+  17| import re
+  18| import sys
+  19| import threading
+  20| import time
+  21| from pathlib import Path
+  22| 
+  23| import numpy as np
+  24| import sounddevice as sd
+  25| from PyQt6.QtCore import Qt, pyqtSignal
+  26| from PyQt6.QtGui import QFont
+  27| from PyQt6.QtWidgets import (
+  28|     QApplication, QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+  29|     QMainWindow, QPushButton, QTextEdit, QVBoxLayout, QWidget,
+  30| )
+  31| 
+  32| sys.path.insert(0, str(Path(__file__).resolve().parent))
+  33| 
+  34| from core import devices as dev_mod                     # noqa: E402
+  35| from core import loopback as lb_mod                     # noqa: E402
+  36| from core.dsp import StreamingResampler, resample_fft                       # noqa: E402
+  37| from core.listen import Listener                        # noqa: E402
+  38| from core.pipeline import Result, VoicePipeline          # noqa: E402
+  39| from core.settings import (                             # noqa: E402
+  40|     LANGS, LISTEN_PRESETS, VOICES, load_config, load_env, save_config, voice_lang,
+  41| )
+  42| from core import tts as tts_mod                          # noqa: E402
+  43| 
+  44| APP_TITLE = "Live Voice Translator"
+  45| BLOCK_SEC = 0.05
+  46| 
+  47| DARK = """
+  48| QWidget { background: #14161a; color: #e6e8ee; font-size: 13px; }
+  49| QGroupBox { border: 1px solid #2a2f3a; border-radius: 8px; margin-top: 14px; padding: 10px; }
+  50| QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; color: #8b94a7; font-weight: bold; }
+  51| QComboBox { background: #1d2129; border: 1px solid #323a47; border-radius: 6px; padding: 6px 8px; }
+  52| QComboBox QAbstractItemView { background: #1d2129; selection-background-color: #2b6cb0; }
+  53| QPushButton { background: #242a34; border: 1px solid #323a47; border-radius: 6px; padding: 6px 10px; }
+  54| QPushButton:hover { background: #2c3542; }
+  55| QTextEdit { background: #0f1115; border: 1px solid #2a2f3a; border-radius: 8px; }
+  56| """
+  57| 
+  58| 
+  59| # ------------------------------------------------------------------ zoznamy
+  60| def input_items() -> list[tuple[str, tuple]]:
+  61|     items: list[tuple[str, tuple]] = []
+  62|     for d in dev_mod.inputs():
+  63|         items.append((f"{d.name}  [{d.hostapi}]", ("dev", d.index, d.name, d.hostapi)))
+  64|     for spk in lb_mod.speakers():
+  65|         items.append((f"{spk}  [Loopback]", ("loopback", spk)))
+  66|     return items
+  67| 
+  68| 
+  69| def output_items() -> list[tuple[str, tuple]]:
+  70|     return [(x.label(), (x.index, x.name, x.hostapi)) for x in dev_mod.outputs()]
+  71| 
+  72| 
+  73| # -------------------------------------------------------------------- kanál
+  74| class ChannelRunner:
+  75|     """Jeden kanál: buď prekladá, alebo len presúva zvuk (bypass).
+  76| 
+  77|     Vlákna dostávajú frontu a listener ako argumenty, nie cez `self`.
+  78|     Pri reštarte kanála (zmena comba, prepnutie bypass) by starý worker inak
+  79|     siahol na novú frontu a spracoval tie isté výpovede dvakrát - dva hlasy
+  80|     naraz a dvojitá spotreba API.
+  81|     """
+  82| 
+  83|     def __init__(self, name: str, pipeline: VoicePipeline, emit, log) -> None:
+  84|         self.name = name
+  85|         self.pipeline = pipeline
+  86|         self.emit = emit
+  87|         self.log = log
+  88|         self.spec: tuple | None = None
+  89|         self.preset: dict = LISTEN_PRESETS["fast"]
+  90|         self.src_lang = "sk"
+  91|         self.voice = "en-US-AriaNeural"
+  92|         self.out_index: int | None = None
+  93|         self.echo_risk = False
+  94|         self.bypass = False
+  95| 
+  96|         self.listener: Listener | None = None
+  97|         self.thread: threading.Thread | None = None
+  98|         self.worker: threading.Thread | None = None
+  99|         self.queue: queue.Queue = queue.Queue(maxsize=8)
+ 100|         self._stop = threading.Event()
+ 101| 
+ 102|     # --- nastavenie
+ 103|     @staticmethod
+ 104|     def _norm_device(name: str) -> str:
+ 105|         name = (name or "").lower()
+ 106|         name = name.replace("[loopback]", " ")
+ 107|         name = re.sub(r"[^a-z0-9áäčďéíĺľňóôŕšťúýž ]+", " ", name)
+ 108|         return re.sub(r"\s+", " ", name).strip()
+ 109| 
+ 110|     @classmethod
+ 111|     def _same_device(cls, a: str, b: str) -> bool:
+ 112|         """Rovnaké zariadenie z dvoch rôznych API (soundcard vs sounddevice).
+ 113| 
+ 114|         Názvy sa líšia v detailoch ("(Realtek(R) Audio)", "WASAPI"…), preto sa
+ 115|         porovnáva normalizovaný začiatok názvu, nie presná zhoda.
+ 116|         """
+ 117|         na, nb = cls._norm_device(a), cls._norm_device(b)
+ 118|         if not na or not nb:
+ 119|             return False
+ 120|         if na == nb:
+ 121|             return True
+ 122|         short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+ 123|         return len(short) >= 8 and long_.startswith(short)
+ 124| 
+ 125|     def configure(self, spec: tuple, src_lang: str, voice: str,
+ 126|                   out_index: int | None, preset: dict, bypass: bool) -> None:
+ 127|         self.spec = spec
+ 128|         self.src_lang = src_lang
+ 129|         self.voice = voice
+ 130|         self.out_index = out_index
+ 131|         self.preset = preset
+ 132|         self.bypass = bypass
+ 133|         in_name = spec[1] if spec[0] == "loopback" else spec[2]
+ 134|         out_name = ""
+ 135|         for d in dev_mod.outputs():
+ 136|             if d.index == out_index:
+ 137|                 out_name = d.name
+ 138|                 break
+ 139|         self.echo_risk = bool(spec[0] == "loopback" and out_name
+ 140|                               and self._same_device(in_name, out_name))
+ 141| 
+ 142|     # --- beh
+ 143|     def start(self) -> None:
+ 144|         self.stop()
+ 145|         self._stop = threading.Event()
+ 146|         q: queue.Queue = queue.Queue(maxsize=8)
+ 147|         self.queue = q
+ 148| 
+ 149|         stop_ev = self._stop
+ 150|         if self.bypass:
+ 151|             self.thread = threading.Thread(target=self._passthrough_loop, args=(stop_ev,),
+ 152|                                            daemon=True)
+ 153|             self.thread.start()
+ 154|             return
+ 155| 
+ 156|         try:
+ 157|             listener = (Listener(source=lb_mod.LoopbackStream(self.spec[1]), **self.preset)
+ 158|                         if self.spec[0] == "loopback"
+ 159|                         else Listener(self.spec[1], **self.preset))
+ 160|         except Exception as exc:
+ 161|             self.listener = None
+ 162|             self.log(f"{self.name}: vstup sa nedá otvoriť — {exc}", "#f4776b")
+ 163|             return
+ 164| 
+ 165|         self.listener = listener
+ 166|         self.thread = threading.Thread(target=self._listen_loop, args=(listener, q, stop_ev),
+ 167|                                        daemon=True)
+ 168|         self.worker = threading.Thread(target=self._work_loop, args=(listener, q, stop_ev),
+ 169|                                        daemon=True)
+ 170|         self.thread.start()
+ 171|         self.worker.start()
+ 172| 
+ 173|     def stop(self) -> None:
+ 174|         self._stop.set()
+ 175|         listener = self.listener
+ 176|         q = self.queue
+ 177|         if listener is not None:
+ 178|             listener.stop()
+ 179|         try:
+ 180|             q.put_nowait(None)          # prebudí worker
+ 181|         except Exception:
+ 182|             pass
+ 183|         for thread in (self.thread, self.worker):
+ 184|             if thread is not None and thread.is_alive():
+ 185|                 thread.join(timeout=4.0)
+ 186|         self.listener = None
+ 187|         self.thread = None
+ 188|         self.worker = None
+ 189| 
+ 190|     @property
+ 191|     def running(self) -> bool:
+ 192|         return self.thread is not None and self.thread.is_alive()
+ 193| 
+ 194|     # --- preklad
+ 195|     def _listen_loop(self, listener: Listener, q: queue.Queue, stop_ev: threading.Event) -> None:
+ 196|         try:
+ 197|             listener.run(lambda u: self._enqueue(q, u),
+ 198|                          on_level=lambda p, s: self.emit(("level", self.name, p, s)))
+ 199|         except Exception as exc:
+ 200|             self.log(f"{self.name}: počúvanie zlyhalo — {exc}", "#f4776b")
+ 201|             self.emit(("dead", self.name, str(exc)))
+ 202| 
+ 203|     @staticmethod
+ 204|     def _enqueue(q: queue.Queue, utterance) -> None:
+ 205|         try:
+ 206|             q.put_nowait(utterance)
+ 207|         except queue.Full:
+ 208|             try:
+ 209|                 q.get_nowait()
+ 210|                 q.put_nowait(utterance)
+ 211|             except Exception:
+ 212|                 pass
+ 213| 
+ 214|     def _work_loop(self, listener: Listener, q: queue.Queue,
+ 215|                    stop_ev: threading.Event) -> None:
+ 216|         # stop_ev je vlastný tomuto spusteniu: self._stop sa pri reštarte
+ 217|         # prepíše novým (nenastaveným) eventom a staré vlákno by bežalo ďalej
+ 218|         while not stop_ev.is_set():
+ 219|             try:
+ 220|                 utterance = q.get(timeout=0.2)
+ 221|             except queue.Empty:
+ 222|                 if listener.stop_event.is_set():
+ 223|                     return
+ 224|                 continue
+ 225|             if utterance is None:
+ 226|                 return
+ 227|             on_play = None
+ 228|             if self.echo_risk:
+ 229|                 on_play = lambda dur, l=listener: l.mute_for(dur + 0.25)  # noqa: E731
+ 230|             try:
+ 231|                 res = self.pipeline.process(
+ 232|                     utterance.audio, utterance.samplerate, self.src_lang, self.voice,
+ 233|                     self.out_index,
+ 234|                     emit=lambda stage, text: self.emit(("stage", self.name, stage, text)),
+ 235|                     on_play=on_play)
+ 236|             except Exception as exc:
+ 237|                 res = Result()
+ 238|                 res.warnings.append(f"Chyba: {exc}")
+ 239|             self.emit(("result", self.name, res))
+ 240|             if stop_ev.is_set():
+ 241|                 return
+ 242| 
+ 243|     # --- bypass: vstup -> výstup bez prekladu
+ 244|     def _passthrough_loop(self, stop_ev: threading.Event) -> None:
+ 245|         source = None
+ 246|         in_stream = None
+ 247|         resampler = None
+ 248|         try:
+ 249|             if self.spec[0] == "loopback":
+ 250|                 source = lb_mod.LoopbackStream(self.spec[1])
+ 251|                 source.start()
+ 252|                 in_sr = int(source.samplerate)
+ 253|                 read = source.read
+ 254|             else:
+ 255|                 info = sd.query_devices(self.spec[1])
+ 256|                 in_sr = int(info["default_samplerate"])
+ 257|                 in_stream = sd.InputStream(device=self.spec[1], channels=1, samplerate=in_sr,
+ 258|                                            dtype="float32", blocksize=int(in_sr * BLOCK_SEC))
+ 259|                 in_stream.start()
+ 260|                 read = lambda n: in_stream.read(n)[0].reshape(-1).astype(np.float32)  # noqa: E731
+ 261| 
+ 262|             if self.out_index is None:
+ 263|                 self.log(f"{self.name}: bypass bez výstupu", "#f4776b")
+ 264|                 return
+ 265| 
+ 266|             # ak výstup zvládne vstupnú frekvenciu, neprevzorkováva sa vôbec
+ 267|             out_sr = in_sr
+ 268|             try:
+ 269|                 sd.check_output_settings(device=self.out_index, samplerate=in_sr,
+ 270|                                          channels=1, dtype="float32")
+ 271|             except Exception:
+ 272|                 out_sr = int(sd.query_devices(self.out_index)["default_samplerate"])
+ 273|                 resampler = StreamingResampler(in_sr, out_sr)
+ 274| 
+ 275|             n = max(1, int(in_sr * BLOCK_SEC))
+ 276|             with sd.OutputStream(device=self.out_index, samplerate=out_sr, channels=1,
+ 277|                                  dtype="float32", blocksize=n) as out:
+ 278|                 self.log(f"{self.name}: LEN PRESÚVAM {in_sr} → {out_sr} Hz", "#8ab4f8")
+ 279|                 while not stop_ev.is_set():
+ 280|                     block = read(n)
+ 281|                     if block.size == 0:
+ 282|                         time.sleep(0.01)
+ 283|                         continue
+ 284|                     if resampler is not None:
+ 285|                         block = resampler.process(block)
+ 286|                         if block.size == 0:
+ 287|                             continue
+ 288|                     try:
+ 289|                         out.write(np.ascontiguousarray(block.reshape(-1, 1), dtype=np.float32))
+ 290|                     except Exception:
+ 291|                         break
+ 292|         except Exception as exc:
+ 293|             self.log(f"{self.name}: presun zlyhal — {exc}", "#f4776b")
+ 294|             self.emit(("dead", self.name, str(exc)))
+ 295|         finally:
+ 296|             try:
+ 297|                 if in_stream is not None:
+ 298|                     in_stream.stop()
+ 299|                     in_stream.close()
+ 300|             except Exception:
+ 301|                 pass
+ 302|             try:
+ 303|                 if source is not None:
+ 304|                     source.close()
+ 305|             except Exception:
+ 306|                 pass
+ 307| 
+ 308| 
+ 309| # ---------------------------------------------------------------------- okno
+ 310| class MainWindow(QMainWindow):
+ 311|     sig_log = pyqtSignal(str, str)
+ 312|     sig_event = pyqtSignal(object)
+ 313|     sig_level = pyqtSignal(str, float, str)
+ 314| 
+ 315|     CHANNELS = (
+ 316|         ("Kanál 1 — ja hovorím", "ch1", "sk", "en-US-AriaNeural"),
+ 317|         ("Kanál 2 — počúvam hovor", "ch2", "en", "sk-SK-LukasNeural"),
+ 318|     )
+ 319| 
+ 320|     def __init__(self) -> None:
+ 321|         super().__init__()
+ 322|         load_env()
+ 323|         self.cfg = load_config()
+ 324|         self.pipeline = VoicePipeline()
+ 325|         self.runners: dict[str, ChannelRunner] = {}
+ 326|         self.ui: dict[str, dict] = {}
+ 327|         self.bypass = bool(self.cfg.get("bypass", False))
+ 328| 
+ 329|         self.setWindowTitle(APP_TITLE)
+ 330|         self.setStyleSheet(DARK)
+ 331|         self.resize(1100, 720)
+ 332|         self._build_ui()
+ 333|         self.sig_log.connect(self.log)
+ 334|         self.sig_event.connect(self._on_event)
+ 335|         self.sig_level.connect(self._on_level)
+ 336|         self._refresh_devices()      # vnútri už robí _restore + _apply_all
+ 337|         self.log("Oba kanály bežia. Tlačidlo prepína 'prekladá' / 'len presúva'.", "#7dd3a0")
+ 338| 
+ 339|     # ---------------------------------------------------------------- UI
+ 340|     def _build_ui(self) -> None:
+ 341|         root = QWidget()
+ 342|         self.setCentralWidget(root)
+ 343|         outer = QVBoxLayout(root)
+ 344|         outer.setContentsMargins(16, 12, 16, 12)
+ 345|         outer.setSpacing(10)
+ 346| 
+ 347|         head = QHBoxLayout()
+ 348|         title = QLabel(f"<b>{APP_TITLE}</b> · dva kanály, oba bežia stále")
+ 349|         title.setStyleSheet("font-size: 16px;")
+ 350|         head.addWidget(title)
+ 351|         head.addStretch(1)
+ 352|         self.refresh_btn = QPushButton("Obnoviť zariadenia")
+ 353|         self.refresh_btn.clicked.connect(self._refresh_devices)
+ 354|         head.addWidget(self.refresh_btn)
+ 355|         outer.addLayout(head)
+ 356| 
+ 357|         body = QHBoxLayout()
+ 358|         body.setSpacing(14)
+ 359|         outer.addLayout(body, 1)
+ 360| 
+ 361|         left = QVBoxLayout()
+ 362|         left.setSpacing(10)
+ 363|         left_w = QWidget()
+ 364|         left_w.setLayout(left)
+ 365|         left_w.setFixedWidth(600)
+ 366|         body.addWidget(left_w, 0)
+ 367| 
+ 368|         for title_text, key, src_lang, voice in self.CHANNELS:
+ 369|             box = QGroupBox(title_text)
+ 370|             grid = QGridLayout(box)
+ 371|             grid.setContentsMargins(10, 14, 12, 10)
+ 372|             grid.setVerticalSpacing(7)
+ 373| 
+ 374|             grid.addWidget(QLabel("Vstup:"), 0, 0)
+ 375|             in_combo = QComboBox()
+ 376|             in_combo.setMinimumWidth(350)
+ 377|             grid.addWidget(in_combo, 0, 1)
+ 378| 
+ 379|             grid.addWidget(QLabel("Jazyk vstupu:"), 1, 0)
+ 380|             lang_combo = QComboBox()
+ 381|             for code in ("sk", "en", "de", "cs"):
+ 382|                 lang_combo.addItem(f"{LANGS[code]} ({code})", code)
+ 383|             grid.addWidget(lang_combo, 1, 1)
+ 384| 
+ 385|             grid.addWidget(QLabel("Výstup:"), 2, 0)
+ 386|             out_combo = QComboBox()
+ 387|             grid.addWidget(out_combo, 2, 1)
+ 388| 
+ 389|             grid.addWidget(QLabel("Hlas (jazyk výstupu):"), 3, 0)
+ 390|             voice_combo = QComboBox()
+ 391|             for code in ("en", "sk", "de", "cs"):
+ 392|                 for voice_id, label in VOICES[code]:
+ 393|                     voice_combo.addItem(f"{label}  ·  {voice_lang(voice_id)}", voice_id)
+ 394|             grid.addWidget(voice_combo, 3, 1)
+ 395| 
+ 396|             state = QLabel("…")
+ 397|             state.setStyleSheet("color:#8b94a7;")
+ 398|             grid.addWidget(state, 4, 0)
+ 399|             last = QLabel("—")
+ 400|             last.setWordWrap(True)
+ 401|             last.setStyleSheet("color:#8b94a7;")
+ 402|             grid.addWidget(last, 4, 1)
+ 403| 
+ 404|             left.addWidget(box)
+ 405|             self.ui[key] = {"in": in_combo, "lang": lang_combo, "out": out_combo,
+ 406|                             "voice": voice_combo, "state": state, "last": last}
+ 407| 
+ 408|             runner = ChannelRunner(title_text.split(" — ")[0], self.pipeline,
+ 409|                                    emit=lambda payload: self.sig_event.emit(payload),
+ 410|                                    log=lambda text, color: self.sig_log.emit(text, color))
+ 411|             self.runners[key] = runner
+ 412| 
+ 413|             for widget in (in_combo, lang_combo, out_combo, voice_combo):
+ 414|                 widget.currentIndexChanged.connect(lambda _=0, k=key: self._apply_channel(k))
+ 415| 
+ 416|         self.mode_btn = QPushButton()
+ 417|         self.mode_btn.setMinimumHeight(48)
+ 418|         self.mode_btn.clicked.connect(self._toggle_bypass)
+ 419|         left.addWidget(self.mode_btn)
+ 420|         left.addStretch(1)
+ 421|         self._update_mode_button()
+ 422| 
+ 423|         right = QVBoxLayout()
+ 424|         right.setSpacing(6)
+ 425|         head2 = QHBoxLayout()
+ 426|         head2.addWidget(QLabel("<b>Priebeh</b>"))
+ 427|         clear_btn = QPushButton("Vymazať")
+ 428|         clear_btn.setFixedWidth(90)
+ 429|         head2.addWidget(clear_btn, alignment=Qt.AlignmentFlag.AlignRight)
+ 430|         right.addLayout(head2)
+ 431|         self.log_box = QTextEdit()
+ 432|         self.log_box.setReadOnly(True)
+ 433|         self.log_box.setFont(QFont("Consolas", 10))
+ 434|         right.addWidget(self.log_box, 1)
+ 435|         clear_btn.clicked.connect(self.log_box.clear)
+ 436|         body.addLayout(right, 1)
+ 437| 
+ 438|     def _update_mode_button(self) -> None:
+ 439|         if self.bypass:
+ 440|             self.mode_btn.setText("LEN PRESÚVAM — neprekladá sa   (klikni pre preklad)")
+ 441|             self.mode_btn.setStyleSheet(
+ 442|                 "QPushButton { background:#f5b455; color:#2a1c00; font-size:14px; font-weight:bold;"
+ 443|                 " border:none; border-radius:10px; padding:10px; }")
+ 444|         else:
+ 445|             self.mode_btn.setText("PREKLADÁM   (klikni pre režim len presúvať)")
+ 446|             self.mode_btn.setStyleSheet(
+ 447|                 "QPushButton { background:#10b981; color:#06231a; font-size:14px; font-weight:bold;"
+ 448|                 " border:none; border-radius:10px; padding:10px; }")
+ 449| 
+ 450|     # ------------------------------------------------------------ zariadenia
+ 451|     def _refresh_devices(self) -> None:
+ 452|         ins = input_items()
+ 453|         outs = output_items()
+ 454|         for widgets in self.ui.values():
+ 455|             for combo, items in ((widgets["in"], ins), (widgets["out"], outs)):
+ 456|                 combo.blockSignals(True)
+ 457|                 combo.clear()
+ 458|                 for label, data in items:
+ 459|                     combo.addItem(label, data)
+ 460|                 combo.blockSignals(False)
+ 461|         self.log(f"Zariadenia: {len(ins)} vstupov (vrátane loopback), {len(outs)} výstupov.",
+ 462|                  "#8ab4f8")
+ 463|         self._restore()
+ 464|         self._apply_all(save=False)
+ 465| 
+ 466|     def _restore(self) -> None:
+ 467|         """Obnoví uložené voľby; pri prvom štarte odvodí rozumné defaulty."""
+ 468|         defaults = {
+ 469|             "ch1": {"in": ("headset", "microphone"), "out": ("cable input", "cable")},
+ 470|             "ch2": {"in": ("loopback", "speakers"), "out": ("headphone", "headset")},
+ 471|         }
+ 472|         for _, key, src_lang, voice in self.CHANNELS:
+ 473|             w = self.ui[key]
+ 474|             for combo in (w["in"], w["lang"], w["out"], w["voice"]):
+ 475|                 combo.blockSignals(True)
+ 476|             saved_in = self.cfg.get(f"{key}_in")
+ 477|             if saved_in:
+ 478|                 self._select_in(w["in"], saved_in)
+ 479|             else:
+ 480|                 self._pick_by_name(w["in"], defaults[key]["in"])
+ 481|             idx = w["lang"].findData(self.cfg.get(f"{key}_lang", src_lang))
+ 482|             if idx >= 0:
+ 483|                 w["lang"].setCurrentIndex(idx)
+ 484|             saved_out = self.cfg.get(f"{key}_out")
+ 485|             if saved_out:
+ 486|                 self._select_out(w["out"], saved_out)
+ 487|             else:
+ 488|                 self._pick_by_name(w["out"], defaults[key]["out"])
+ 489|             idx = w["voice"].findData(self.cfg.get(f"{key}_voice", voice))
+ 490|             if idx >= 0:
+ 491|                 w["voice"].setCurrentIndex(idx)
+ 492|             for combo in (w["in"], w["lang"], w["out"], w["voice"]):
+ 493|                 combo.blockSignals(False)
+ 494| 
+ 495|     @staticmethod
+ 496|     def _pick_by_name(combo: QComboBox, needles: tuple[str, ...]) -> None:
+ 497|         """Vyber prvú položku, ktorej text obsahuje niektoré z kľúčových slov."""
+ 498|         for needle in needles:
+ 499|             for i in range(combo.count()):
+ 500|                 if needle in combo.itemText(i).lower():
+ 501|                     combo.setCurrentIndex(i)
+ 502|                     return
+ 503| 
+ 504|     @staticmethod
+ 505|     def _select_in(combo: QComboBox, wanted) -> None:
+ 506|         if not wanted:
+ 507|             return
+ 508|         for i in range(combo.count()):
+ 509|             data = combo.itemData(i)
+ 510|             if data[0] == "loopback":
+ 511|                 if (isinstance(wanted, str) and wanted == data[1]) or \
+ 512|                    (isinstance(wanted, (list, tuple)) and len(wanted) == 1 and wanted[0] == data[1]):
+ 513|                     combo.setCurrentIndex(i)
+ 514|                     return
+ 515|             else:
+ 516|                 if isinstance(wanted, (list, tuple)) and len(wanted) == 2:
+ 517|                     if data[2] == wanted[0] and data[3] == wanted[1]:
+ 518|                         combo.setCurrentIndex(i)
+ 519|                         return
+ 520| 
+ 521|     @staticmethod
+ 522|     def _select_out(combo: QComboBox, wanted) -> None:
+ 523|         if not wanted or not isinstance(wanted, (list, tuple)) or len(wanted) != 2:
+ 524|             return
+ 525|         for i in range(combo.count()):
+ 526|             data = combo.itemData(i)
+ 527|             if data[1] == wanted[0] and data[2] == wanted[1]:
+ 528|                 combo.setCurrentIndex(i)
+ 529|                 return
+ 530| 
+ 531|     def _apply_all(self, save: bool) -> None:
+ 532|         for _, key, _, _ in self.CHANNELS:
+ 533|             self._apply_channel(key, save=False)
+ 534|         if save:
+ 535|             save_config(self.cfg)
+ 536| 
+ 537|     def _apply_channel(self, key: str, save: bool = True) -> None:
+ 538|         w = self.ui[key]
+ 539|         runner = self.runners[key]
+ 540|         spec = w["in"].currentData()
+ 541|         out = w["out"].currentData()
+ 542|         if not spec or not out:
+ 543|             # zariadenie zmizlo (napr. odpojený Bluetooth): staré vlákna
+ 544|             # nesmú zostať bežať na neplatnom zariadení
+ 545|             runner.stop()
+ 546|             w["state"].setText("○ bez zariadenia")
+ 547|             w["state"].setStyleSheet("color:#f4776b; font-weight:bold;")
+ 548|             return
+ 549|         runner.configure(spec, w["lang"].currentData() or "sk",
+ 550|                          w["voice"].currentData() or "en-US-AriaNeural",
+ 551|                          out[0], LISTEN_PRESETS["fast"], self.bypass)
+ 552|         runner.start()
+ 553|         w["state"].setText("● beží" if runner.running else "○ nebeží")
+ 554|         w["state"].setStyleSheet("color:#7dd3a0; font-weight:bold;"
+ 555|                                  if runner.running else "color:#f4776b; font-weight:bold;")
+ 556|         self.cfg[f"{key}_in"] = spec[1] if spec[0] == "loopback" else [spec[2], spec[3]]
+ 557|         self.cfg[f"{key}_lang"] = w["lang"].currentData()
+ 558|         self.cfg[f"{key}_out"] = [out[1], out[2]]
+ 559|         self.cfg[f"{key}_voice"] = w["voice"].currentData()
+ 560|         self.cfg["bypass"] = self.bypass
+ 561|         if save:
+ 562|             save_config(self.cfg)
+ 563| 
+ 564|     def _toggle_bypass(self) -> None:
+ 565|         self.bypass = not self.bypass
+ 566|         self._update_mode_button()
+ 567|         self._apply_all(save=True)
+ 568|         self.log("Režim: " + ("LEN PRESÚVAM (bez prekladu)" if self.bypass else "PREKLADÁM"),
+ 569|                  "#f5b455" if self.bypass else "#7dd3a0")
+ 570| 
+ 571|     # --------------------------------------------------------------- udalosti
+ 572|     def _on_event(self, payload: tuple) -> None:
+ 573|         kind = payload[0]
+ 574|         if kind == "dead":
+ 575|             _, name, msg = payload
+ 576|             key = next((k for k, r in self.runners.items() if r.name == name), None)
+ 577|             if key:
+ 578|                 self.ui[key]["state"].setText("○ spadol")
+ 579|                 self.ui[key]["state"].setStyleSheet("color:#f4776b; font-weight:bold;")
+ 580|             self.log(f"{name}: kanál zastavený — {msg}", "#f4776b")
+ 581|             return
+ 582|         if kind == "stage":
+ 583|             _, name, stage, text = payload
+ 584|             color = {"stt": "#7dd3a0", "mt": "#8ab4f8", "warn": "#f5b455",
+ 585|                      "error": "#f4776b", "done": "#6b7385"}.get(stage, "#8b94a7")
+ 586|             if text.startswith("[") or stage in ("warn", "error"):
+ 587|                 self.log(f"{name}: {text}", color)
+ 588|         elif kind == "result":
+ 589|             _, name, res = payload
+ 590|             key = next((k for k, r in self.runners.items() if r.name == name), None)
+ 591|             if not key:
+ 592|                 return
+ 593|             label = self.ui[key]["last"]
+ 594|             text = res.translation or (res.warnings[-1] if res.warnings else "—")
+ 595|             label.setText(text[:130])
+ 596|             label.setStyleSheet("color:#7dd3a0;" if res.translation else "color:#f5b455;")
+ 597|         elif kind == "level":
+ 598|             _, name, peak, state = payload
+ 599|             self.sig_level.emit(name, peak, state)
+ 600| 
+ 601|     def _on_level(self, name: str, peak: float, state: str) -> None:
+ 602|         key = next((k for k, r in self.runners.items() if r.name == name), None)
+ 603|         if not key:
+ 604|             return
+ 605|         bars = min(8, int(peak * 50))
+ 606|         meter = "▮" * bars + "·" * (8 - bars)
+ 607|         word = {"idle": "ticho", "speech": "reč", "paused": "čaká"}.get(state, state)
+ 608|         label = self.ui[key]["state"]
+ 609|         if state in ("speech", "paused"):
+ 610|             label.setText(f"● {word} {meter}")
+ 611|             label.setStyleSheet("color:#7dd3a0; font-weight:bold;" if state == "speech"
+ 612|                                 else "color:#f5b455; font-weight:bold;")
+ 613| 
+ 614|     def log(self, text: str, color: str = "#e6e8ee") -> None:
+ 615|         stamp = time.strftime("%H:%M:%S")
+ 616|         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+ 617|         self.log_box.append(f'<span style="color:#5d6474">{stamp}</span> '
+ 618|                             f'<span style="color:{color}">{safe}</span>')
+ 619| 
+ 620|     def closeEvent(self, event) -> None:
+ 621|         for runner in self.runners.values():
+ 622|             try:
+ 623|                 runner.stop()
+ 624|             except Exception:
+ 625|                 pass
+ 626|         event.accept()
+ 627| 
+ 628| 
+ 629| def main() -> int:
+ 630|     app = QApplication(sys.argv)
+ 631|     app.setApplicationName(APP_TITLE)
+ 632|     window = MainWindow()
+ 633|     window.show()
+ 634|     return app.exec()
+ 635| 
+ 636| 
+ 637| if __name__ == "__main__":
+ 638|     try:
+ 639|         sys.exit(main())
+ 640|     except SystemExit:
+ 641|         raise
+ 642|     except Exception:
+ 643|         import traceback
+ 644|         crash = Path(__file__).with_name("crash.log")
+ 645|         try:
+ 646|             crash.write_text(traceback.format_exc(), encoding="utf-8")
+ 647|         except OSError:
+ 648|             pass
+ 649|         raise
