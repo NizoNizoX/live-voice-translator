@@ -51,7 +51,7 @@ class VoicePipeline:
     #: pod týmto peakom je nahrávka ticho
     SILENCE_PEAK = 0.0015
     #: pod týmto RMS je to klik/šum, nie reč - do STT sa neposiela
-    MIN_SPEECH_RMS = 0.006
+    MIN_SPEECH_RMS = 0.007
 
     def __init__(self, stt: STTEngine | None = None, translator: DeepSeekTranslator | None = None,
                  min_seconds: float | None = None):

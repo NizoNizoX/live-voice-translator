@@ -51,6 +51,24 @@ def utterance(peak: float, rms: float, seconds: float = 1.0) -> np.ndarray:
     return noise.astype(np.float32)
 
 
+def vad_case(name: str, audio, expect_utterance: bool) -> bool:
+    """Prejde audio cez VAD a povie, či vznikla výpoveď."""
+    from core.listen import Listener
+    from core.settings import LISTEN_PRESETS
+    listener = Listener(device=None, samplerate=SR, **LISTEN_PRESETS["fast"])
+    got: list = []
+    n = int(SR * 0.05)
+    for start in range(0, len(audio), n):
+        listener._feed(audio[start:start + n], lambda u: got.append(u), None)   # noqa: SLF001
+    silence = np.zeros(int(SR * 0.6), dtype=np.float32)
+    for start in range(0, len(silence), n):
+        listener._feed(silence[start:start + n], lambda u: got.append(u), None)  # noqa: SLF001
+    ok = (len(got) > 0) == expect_utterance
+    print(f"  {'ok ' if ok else 'CHYBA'} VAD {name}: výpovedí {len(got)} "
+          f"(očakávané {'áno' if expect_utterance else 'nie'})")
+    return ok
+
+
 def main() -> int:
     ok = True
     stt = MustNotBeCalled()
@@ -77,6 +95,14 @@ def main() -> int:
     passed = stt.calls == 1
     ok = ok and passed
     print(f"  {'ok ' if passed else 'CHYBA'} reč prejde do STT: volaní {stt.calls}")
+
+    # --- VAD: samotný klik nesmie vyrobiť výpoveď ---
+    click = np.zeros(SR * 1, dtype=np.float32)
+    click[0:80] = 0.15                                # 5 ms klik
+    ok = vad_case("samotný klik", click, False) and ok
+    ok = vad_case("klik + šum", utterance(0.021, 0.0035, 1.5), False) and ok
+    speech = (0.15 * np.sin(2 * np.pi * 220 * np.arange(int(SR * 1.2)) / SR)).astype(np.float32)
+    ok = vad_case("skutočná reč", speech, True) and ok
 
     print("VYSLEDOK:", "OK" if ok else "CHYBA")
     return 0 if ok else 1
