@@ -14,6 +14,7 @@ import numpy as np
 
 from . import dsp
 from . import tts as tts_mod
+from .verify import check as verify_translation, hint as verify_hint
 from .filters import is_hallucination, is_tiny
 from .settings import load_config, voice_lang
 from .stt import STTEngine, STTError
@@ -67,7 +68,7 @@ class VoicePipeline:
                 gain: float = 1.0, play_audio: bool = True,
                 on_play: Callable[[float], None] | None = None,
                 playback=None, echo=None, channel: str = "",
-                repeats=None) -> Result:
+                repeats=None, context=None) -> Result:
         emit = emit or _noop
         audio = np.asarray(audio, dtype=np.float32).reshape(-1)
         res = Result()
@@ -150,13 +151,38 @@ class VoicePipeline:
         tgt = voice_lang(voice)
         emit("mt", f"Prekladám {src_lang} → {tgt}…")
         t0 = time.perf_counter()
+        # história replík: bez nej nemá model čo dosadiť do "pošli mi to"
+        history = context.history() if context is not None else ""
         try:
-            res.translation = self.translator.translate(res.text, src_lang, tgt)
+            res.translation = self.translator.translate(res.text, src_lang, tgt,
+                                                       history=history)
         except TranslateError as exc:
             emit("error", str(exc))
             res.warnings.append(str(exc))
             return res
+
+        # správnosť: čísla, dni, negácia sa nesmú stratiť. Jeden opravný pokus
+        # s explicitným pokynom je lacnejší než nesprávna veta v hovore.
+        problems = verify_translation(res.text, res.translation, src_lang, tgt)
+        if problems:
+            emit("warn", f"Preklad stratil: {', '.join(problems)} — opravujem")
+            try:
+                better = self.translator.translate(res.text, src_lang, tgt,
+                                                   history=history,
+                                                   correction=verify_hint(problems))
+                if better:
+                    fixed = verify_translation(res.text, better, src_lang, tgt)
+                    if len(fixed) < len(problems):
+                        res.translation = better
+                        problems = fixed
+            except TranslateError as exc:
+                res.warnings.append(f"Oprava prekladu zlyhala: {exc}")
+            if problems:
+                emit("warn", f"Preklad aj po oprave stratil: {', '.join(problems)}")
         res.t_mt = time.perf_counter() - t0
+        # do pamäti ide originálny prepis (nie preklad) - aby sa chyby nekopili
+        if context is not None:
+            context.add(src_lang, res.text)
         if not res.translation:
             res.warnings.append("Preklad je prázdny.")
             emit("warn", res.warnings[-1])
