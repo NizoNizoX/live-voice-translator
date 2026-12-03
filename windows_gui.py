@@ -32,7 +32,8 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import devices as dev_mod                     # noqa: E402
-from core import loopback as lb_mod                     # noqa: E402
+from core import loopback as lb_mod
+from core.playback import PlaybackQueue                     # noqa: E402
 from core.dsp import StreamingResampler, resample_fft                       # noqa: E402
 from core.listen import Listener                        # noqa: E402
 from core.pipeline import Result, VoicePipeline          # noqa: E402
@@ -92,6 +93,7 @@ class ChannelRunner:
         self.out_index: int | None = None
         self.echo_risk = False
         self.bypass = False
+        self.playback: PlaybackQueue | None = None
 
         self.listener: Listener | None = None
         self.thread: threading.Thread | None = None
@@ -163,6 +165,12 @@ class ChannelRunner:
             return
 
         self.listener = listener
+        # prehrávanie beží vo vlastnom vlákne: worker berie ďalšiu vetu hneď,
+        # namiesto čakania na koniec zvuku (6,5 s vety = 7,4 s blokovania)
+        self.playback = PlaybackQueue(
+            on_start=lambda dur: (listener.mute_for(dur + 0.25) if self.echo_risk else None),
+            log=self.log)
+        self.playback.start()
         self.thread = threading.Thread(target=self._listen_loop, args=(listener, q, stop_ev),
                                        daemon=True)
         # konfigurácia sa odovzdáva pri štarte: starý worker, ktorý ešte
@@ -176,6 +184,9 @@ class ChannelRunner:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.playback is not None:
+            self.playback.stop()
+            self.playback = None
         listener = self.listener
         q = self.queue
         if listener is not None:
@@ -237,7 +248,7 @@ class ChannelRunner:
                     utterance.audio, utterance.samplerate, src_lang, voice,
                     out_index,
                     emit=lambda stage, text: self.emit(("stage", self.name, stage, text)),
-                    on_play=on_play)
+                    on_play=on_play, playback=self.playback)
             except Exception as exc:
                 res = Result()
                 res.warnings.append(f"Chyba: {exc}")
