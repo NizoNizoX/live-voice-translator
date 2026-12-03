@@ -1,0 +1,18 @@
+# Live Voice Translator Configuration
+audio:
+  sample_rate: 16000
+  channels: 1
+  input_device: "Microphone"      # Fyzický mikrofón
+  virtual_mic: "CABLE Input"      # Virtuálny kábel pre Teams (smer von)
+  virtual_speaker: "CABLE Output" # Virtuálny kábel z Teamsu (smer dnu)
+  output_device: "Speakers"       # Reálne slúchadlá/reproduktory
+
+translation:
+  source_lang: "sk"
+  target_lang: "en"
+  mode: "auto"                    # "auto" alebo "ptt" (Push-to-Talk)
+  bypass: false
+
+api:
+  deepseek_base_url: "https://api.deepseek.com/v1"
+  # Kľúče sa načítavajú z prostredia (.env) alebo tu
