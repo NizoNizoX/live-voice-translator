@@ -243,6 +243,10 @@ def main() -> int:
           f"in={usage.get('promptTokenCount')} out={usage.get('candidatesTokenCount')} "
           f"think={usage.get('thoughtsTokenCount')}")
 
+    if text and meta.get("finish") == "MAX_TOKENS":
+        # čiastočná odpoveď je lepšia než nič; len upozorni, že je orezaná
+        print(f"POZOR: odpoveď orezaná stropom (think={meta.get('usage', {}).get('thoughtsTokenCount')})")
+
     if not text and meta.get("finish") == "MAX_TOKENS":
         # Thinking tokeny sa rátajú do výstupu. Keď model minie strop na
         # uvažovanie, zvyšovať max-tokens nemá zmysel (strop modelu je nižšie) -
@@ -251,7 +255,8 @@ def main() -> int:
         smaller = max(1000, int(prev / 2)) if prev else 4000
         print(f"strop výstupu minulý na uvažovanie (think={prev}) — "
               f"skúšam znova s thinkingBudget={smaller}")
-        text, meta = call(args.model, prompt, args.max_tokens, smaller, None)
+        text, meta = call(args.model, prompt, args.max_tokens, smaller, None,
+                          url_tools=args.repo)
         print(f"finish={meta['finish']} think={meta.get('usage', {}).get('thoughtsTokenCount')}")
 
     if not text:
