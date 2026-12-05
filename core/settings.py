@@ -112,10 +112,16 @@ def load_config() -> dict:
 
 
 def save_config(cfg: dict) -> None:
+    """Zapíše konfiguráciu atomicky: pád v polovici nesmie nechať prázdny súbor."""
+    tmp = CONFIG_JSON.with_suffix(".json.tmp")
     try:
-        CONFIG_JSON.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CONFIG_JSON)
     except OSError:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def voice_lang(voice: str) -> str:
