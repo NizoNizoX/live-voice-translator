@@ -31,7 +31,8 @@ from PyQt6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import devices as dev_mod                     # noqa: E402
+from core import devices as dev_mod
+from core import naming                     # noqa: E402
 from core import loopback as lb_mod
 from core.context import DialogueContext
 from core.echo import EchoGuard, RepeatGuard
@@ -118,50 +119,17 @@ class ChannelRunner:
 
     # --- nastavenie
     @staticmethod
-    def _norm_device(name: str) -> str:
-        name = (name or "").lower()
-        name = name.replace("[loopback]", " ")
-        name = re.sub(r"[^a-z0-9áäčďéíĺľňóôŕšťúýž ]+", " ", name)
-        return re.sub(r"\s+", " ", name).strip()
+    def _same_device(a: str, b: str) -> bool:
+        """True = vstup a výstup sú to isté fyzické zariadenie.
 
-    @classmethod
-    def _same_device(cls, a: str, b: str) -> bool:
-        """Rovnaké zariadenie z dvoch rôznych API (soundcard vs sounddevice).
+        Samotné pravidlo žije v `core/naming.py` (bez PyQt6), aby sa dalo
+        testovať `tools/same_device_test.py` bez GUI a bez zvukovky.
 
-        Názvy sa líšia v detailoch ("(Realtek(R) Audio)", "WASAPI"…), preto sa
-        porovnáva normalizovaný začiatok názvu, nie presná zhoda.
+        Prečo na tom záleží: ak sú to isté zariadenie, mikrofón sa počas
+        prehrávania stíši. Falošné False znamená, že kanál prehrá preklad do
+        reproduktora, ktorý jeho vlastný mikrofón sníma — a prekladá sám seba.
         """
-        na, nb = cls._norm_device(a), cls._norm_device(b)
-        if not na or not nb:
-            return False
-        if na == nb:
-            return True
-        short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
-        if len(short) >= 8 and long_.startswith(short):
-            return True
-        # „Speakers (Realtek(R) Audio)" vs „Speakers (Realtek High Definition
-        # Audio)": to isté zariadenie, ale ani jeden názov nie je prefixom
-        # druhého. Preto sa porovnávajú slová bez vaty a spoločný začiatok.
-        common = 0
-        for x, y in zip(short, long_):
-            if x != y:
-                break
-            common += 1
-        if common >= 12:
-            return True
-        # pozor: "microphone" a "speakers" sa NEodstraňujú - práve ony
-        # rozlišujú vstup od výstupu (inak by sa mikrofón rovnal repráku)
-        stop = {"audio", "output", "input", "vystup", "vstup", "wasapi",
-                "default", "zarizeni", "zariadenie", "device"}
-        ta = {t for t in re.split(r"[^\w]+", short) if t and t not in stop and len(t) > 1}
-        tb = {t for t in re.split(r"[^\w]+", long_) if t and t not in stop and len(t) > 1}
-        if ta and tb:
-            jaccard = len(ta & tb) / len(ta | tb)
-            if jaccard >= 0.6:
-                return True
-        # ak si nie sme istí, radšej True: falošné stíšenie mikrofónu je menšia
-        # škoda než slučka, v ktorej si kanály prekladajú samy seba
-        return False
+        return naming.same_device(a, b)
 
     def configure(self, spec: tuple, src_lang: str, voice: str,
                   out_index: int | None, preset: dict, bypass: bool) -> None:

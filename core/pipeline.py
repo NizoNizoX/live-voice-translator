@@ -5,6 +5,8 @@ volajúci (GUI alebo CLI). Každý krok hlási priebeh cez `emit(stage, text)`.
 """
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import threading
 import time
 from dataclasses import dataclass, field
@@ -14,7 +16,10 @@ import numpy as np
 
 from . import dsp
 from . import tts as tts_mod
-from .verify import check as verify_translation, hint as verify_hint
+from .verify import check as verify_translation
+
+if TYPE_CHECKING:                       # len pre typovú kontrolu, nie import
+    from .translate import DeepSeekTranslator, hint as verify_hint
 from .filters import is_hallucination, is_tiny
 from .settings import load_config, voice_lang
 from .stt import STTEngine, STTError
@@ -162,6 +167,10 @@ class VoicePipeline:
                 emit("warn", res.warnings[-1])
                 res.text = ""
                 return res
+        # sem sa dostane len výpoveď, ktorá prešla ozvenou, opakovaním aj
+        # energetickým filtrom - až teraz sa počíta do RepeatGuardu
+        if repeats is not None:
+            repeats.record(channel, res.text)
         emit("stt", f"[{src_lang.upper()}] {res.text}")
 
         tgt = voice_lang(voice)
@@ -222,17 +231,29 @@ class VoicePipeline:
                 if on_play:
                     on_play(duration)
 
+            def _play_failed() -> None:
+                """Prehratie zlyhalo (zariadenie odpojené) - zvuk neodznel."""
+                if echo is not None:
+                    echo.unregister(channel, res.translation)
+
             if play_audio and playback is not None:
                 # prehratie ide do vlastného vlákna: worker berie ďalšiu vetu
                 # hneď, namiesto čakania 7 s na koniec zvuku. Callback ide do
                 # fronty spolu s vetou, aby sa spustil až pri skutočnom prehratí
                 # (fronta môže mať zdržanie desiatky sekúnd).
                 playback.submit(samples, sr, out_device, gain, duration,
-                                on_play=_starts_now)
-            else:
+                                on_play=_starts_now, on_fail=_play_failed)
+            elif play_audio:
+                # priame prehratie (bez fronty): registruj až keď zvuk naozaj
+                # ide von, a pri zlyhaní ho zase vezmi späť
                 _starts_now()
-                if play_audio:
+                try:
                     tts_mod.play(samples, sr, out_device, gain=gain)
+                except Exception:
+                    _play_failed()
+                    raise
+            # `play_audio=False` (selftest, testy bez zvuku) sa neregistruje
+            # vôbec: nič sa neprehralo, takže ozvena nemôže vzniknúť
         except TTSError as exc:
             emit("error", str(exc))
             res.warnings.append(str(exc))

@@ -52,6 +52,18 @@ class EchoGuard:
             self._spoken.append((expiry, channel, norm))
             self._spoken = [x for x in self._spoken if x[0] >= now][-40:]
 
+    def unregister(self, channel: str, text: str) -> None:
+        """Zabudne text, ktorý sa napokon neprehral (zariadenie zlyhalo).
+
+        Bez toho by v pamäti zostala veta, ktorú nikto nepočul, a skutočná
+        replika protistrany s rovnakým textom by sa zahodila ako ozvena.
+        """
+        norm = _norm(text)
+        if len(norm) < 4:
+            return
+        with self._lock:
+            self._spoken = [x for x in self._spoken if not (x[1] == channel and x[2] == norm)]
+
     def is_echo(self, channel: str, text: str) -> bool:
         """True = text je ozvena prehratia z INÉHO kanála."""
         norm = _norm(text)
@@ -91,9 +103,26 @@ class RepeatGuard:
         self._seen: dict[str, list[float]] = {}
 
     def is_repeat(self, channel: str, text: str) -> bool:
+        """Len sa pýta, nič nezapisuje - inak by sa počítali aj zahodené vety."""
         norm = _norm(text)
         if len(norm) < 4:
             return False
+        now = time.monotonic()
+        key = f"{channel}|{norm}"
+        with self._lock:
+            times = [t for t in self._seen.get(key, []) if now - t <= self.window]
+        return len(times) >= self.limit
+
+    def record(self, channel: str, text: str) -> None:
+        """Zapíše výpoveď, ktorá naozaj prešla do prekladu.
+
+        Počítať aj zahodené výpovede znamená, že človek, ktorý tú istú vetu
+        zopakuje štyrikrát (napr. keď ho protistrana nepočuje), je od štvrtého
+        razu umlčaný - hoci slučka neexistuje.
+        """
+        norm = _norm(text)
+        if len(norm) < 4:
+            return
         now = time.monotonic()
         key = f"{channel}|{norm}"
         with self._lock:
@@ -102,4 +131,3 @@ class RepeatGuard:
             self._seen[key] = times
             if len(self._seen) > 200:
                 self._seen = {k: v for k, v in self._seen.items() if v and now - v[-1] <= self.window}
-        return len(times) > self.limit

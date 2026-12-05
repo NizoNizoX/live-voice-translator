@@ -156,6 +156,9 @@ Namerané výsledky:
 .venv\Scripts\python.exe tools\vad_segment_test.py      :: delenie viet, pokrytie reči, fragmenty
 .venv\Scripts\python.exe tools\silence_cost_test.py     :: ticho nesmie zavolať platené STT
 .venv\Scripts\python.exe tools\verify_test.py           :: kontrolór strát (čísla, dni, negácia)
+.venv\Scripts\python.exe tools\verify_corpus_test.py    :: korpus: čo nesmie hlásiť a čo musí chytiť
+.venv\Scripts\python.exe tools\same_device_test.py      :: rovnaké zariadenie podľa názvu
+.venv\Scripts\python.exe tools\echo_register_test.py    :: ozvena sa registruje len pri prehratí
 .venv\Scripts\python.exe tools\echo_test.py             :: ozvena a opakovaná fráza
 .venv\Scripts\python.exe tools\playback_test.py         :: fronta prehrávania
 .venv\Scripts\python.exe tools\startup_once_test.py     :: kanály sa štartujú raz
@@ -203,6 +206,7 @@ selftest.py         end-to-end test bez mikrofónu
 core/
   settings.py       .env, konfigurácia, jazyky, hlasy, VAD presety
   devices.py        zoznam zariadení a stabilné hľadanie podľa (názov, hostAPI)
+  naming.py         „to isté zariadenie?" podľa názvu (bez PyQt6, testovateľné)
   loopback.py       WASAPI loopback cez soundcard
   listen.py         VAD: delenie reči na výpovede, rez v najtichšom mieste
   filters.py        filter halucinácií podľa energie výpovede

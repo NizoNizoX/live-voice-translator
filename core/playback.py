@@ -56,14 +56,15 @@ class PlaybackQueue:
     # --- fronta
     def submit(self, samples: np.ndarray, samplerate: int, device: int | None,
                gain: float = 1.0, duration: float = 0.0,
-               on_play: Callable[[], None] | None = None) -> bool:
+               on_play: Callable[[], None] | None = None,
+               on_fail: Callable[[], None] | None = None) -> bool:
         """Zaradí vetu do fronty; `on_play` sa zavolá tesne pred prehratím.
 
         Callback patrí sem, nie do pipeline: fronta môže mať 40 s zdržanie a len
         tu je známe, kedy zvuk skutočne začne. Na tom závisí mute mikrofónu aj
         okno proti ozvene.
         """
-        item = (samples, int(samplerate), device, float(gain), float(duration), on_play)
+        item = (samples, int(samplerate), device, float(gain), float(duration), on_play, on_fail)
         try:
             self._q.put_nowait(item)
             return True
@@ -94,15 +95,23 @@ class PlaybackQueue:
                 continue
             if item is None:
                 return
-            samples, samplerate, device, gain, duration, on_play = item
+            samples, samplerate, device, gain, duration, on_play, on_fail = item
             try:
                 if on_play is not None:
                     on_play()
                 elif self._on_start is not None:
+                    # fallback pre volajúcich bez `on_play` (tools/*): pipeline
+                    # posiela vlastný callback, takže sem sa nedostane
                     self._on_start(duration)
                 tts_mod.play(samples, samplerate, device, gain=gain)
                 self.played += 1
             except Exception as exc:                     # zariadenie odpojené, WASAPI chyba
                 self.errors += 1
+                # zvuk sa neozval - volajúci musí vziať späť registráciu ozveny
+                if on_fail is not None:
+                    try:
+                        on_fail()
+                    except Exception:
+                        pass
                 if self._log:
                     self._log(f"Prehratie zlyhalo: {exc}", "#f4776b")

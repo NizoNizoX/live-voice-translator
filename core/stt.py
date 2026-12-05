@@ -1,11 +1,11 @@
 """Prepis reči: Groq Whisper (online) alebo lokálny faster-whisper.
 
-Groq free tier má limit 20 požiadaviek za minútu — pri dvoch kanáloch a
-krátkych vetách sa prekročí veľmi ľahko. Preto:
-- token bucket pustí max ~18 požiadaviek/min (spoločný pre oba kanály),
-- na HTTP 429 sa čaká podľa hlavičky `retry-after` a skúša sa znova,
-- v režime `auto` sa po vyčerpaní limitu prepne na lokálny model
-  (faster-whisper na CPU, bez kvót, ale pomalší a menej presný).
+Tempo volaní drží token bucket (`stt_max_per_minute`, default 120 — platený
+Developer tier má 400/min, free tier 20/min).
+
+Pri HTTP 429 sa **NEskúša znova**: každý ďalší pokus je sekunda latencie
+nazmar. Nastaví sa cooldown 30–60 s (podľa hlavičky `retry-after`) a volania
+idú rovno na lokálny model; po uplynutí sa Groq skúsi znovu.
 
 Z audia sa robí WAV v pamäti - žiadne dočasné súbory.
 """
@@ -134,35 +134,33 @@ class GroqSTT:
             # (Kovostroj, Novák) a jednotky stabilné cez repliky
             data["prompt"] = prompt_text[-200:]
 
-        for attempt in range(3):
-            try:
-                res = SESSION.post(
-                    GROQ_URL,
-                    headers={"Authorization": f"Bearer {self.key}",
-                             "User-Agent": "live-voice-translator/1.0"},
-                    files={"file": ("audio.wav", wav, "audio/wav")},
-                    data=data,
-                    timeout=self.timeout,
-                )
-            except requests.RequestException as exc:
-                raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
+        try:
+            res = SESSION.post(
+                GROQ_URL,
+                headers={"Authorization": f"Bearer {self.key}",
+                         "User-Agent": "live-voice-translator/1.0"},
+                files={"file": ("audio.wav", wav, "audio/wav")},
+                data=data,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise STTError(f"STT spojenie zlyhalo: {exc}") from exc
 
-            if res.status_code == 200:
-                return self._parse(res, audio_seconds=len(audio) / float(samplerate or 1))
-            if res.status_code == 429:
-                # po prvom 429 nemá zmysel skúšať to isté 3x: každý pokus je
-                # ďalšia sekunda latencie. Radšej 45 s rovno lokálny model.
-                header = res.headers.get("retry-after")
-                try:
-                    wait = float(str(header).rstrip("s")) if header else 0.0
-                except ValueError:
-                    wait = 0.0
-                self._cooldown_until = time.monotonic() + max(30.0, min(wait, 60.0))
-                raise RateLimited(
-                    f"Groq 429: limit vyčerpaný, {self._cooldown_until - time.monotonic():.0f} s "
-                    "sa nepýtam a idem na lokálny model.")
-            raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
-        raise RateLimited("Groq 429: limit vyčerpaný.")
+        if res.status_code == 200:
+            return self._parse(res, audio_seconds=len(audio) / float(samplerate or 1))
+        if res.status_code == 429:
+            # druhý pokus nemá zmysel: limit nevyprší za sekundu. Cooldown
+            # posiela ďalšie výpovede rovno na lokálny model.
+            header = res.headers.get("retry-after")
+            try:
+                wait = float(str(header).rstrip("s")) if header else 0.0
+            except ValueError:
+                wait = 0.0
+            self._cooldown_until = time.monotonic() + max(30.0, min(wait, 60.0))
+            raise RateLimited(
+                f"Groq 429: limit vyčerpaný, {self._cooldown_until - time.monotonic():.0f} s "
+                "sa nepýtam a idem na lokálny model.")
+        raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
 
     @staticmethod
     def _parse(response, audio_seconds: float = 0.0) -> str:

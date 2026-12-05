@@ -65,11 +65,22 @@ def main() -> int:
             ok = False
         print(f"  {flag} {name}: zahodiť={got}")
 
-    # slučka: tá istá fráza trikrát
+    # slučka: tá istá fráza trikrát po sebe prejde, štvrtá je slučka.
+    # Počítajú sa len výpovede, ktoré naozaj prešli do prekladu (`record`),
+    # aby zahodené vety neumlčali človeka, ktorý tú istú vetu zopakuje.
     r = RepeatGuard(window=10.0, limit=3)
-    seq = [r.is_repeat("Kanál 1", "Ďakujem za pozornosť.") for _ in range(4)]
-    print(f"  {'ok ' if seq[:3] == [False, False, False] and seq[3] else 'CHYBA'} slučka: {seq}")
-    ok = ok and seq[:3] == [False, False, False] and seq[3]
+    seq = []
+    for _ in range(4):
+        seq.append(r.is_repeat("Kanál 1", "Ďakujem za pozornosť."))
+        r.record("Kanál 1", "Ďakujem za pozornosť.")
+    print(f"  {'ok ' if seq == [False, False, False, True] else 'CHYBA'} slučka: {seq}")
+    ok = ok and seq == [False, False, False, True]
+
+    # zahodené výpovede sa nepočítajú: človek, ktorý vetu zopakuje 5x, prejde
+    r2 = RepeatGuard(window=10.0, limit=3)
+    dropped = [r2.is_repeat("Kanál 1", "Počujete ma?") for _ in range(6)]
+    print(f"  {'ok ' if not any(dropped) else 'CHYBA'} bez record sa neumlčí: {dropped}")
+    ok = ok and not any(dropped)
 
     print("VYSLEDOK:", "OK" if ok else "CHYBA")
     return 0 if ok else 1

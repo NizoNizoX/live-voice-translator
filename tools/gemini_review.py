@@ -1,11 +1,14 @@
-"""Code review appky cez Gemini 4 Hydrogen (Google AI Studio).
+"""Code review appky cez Gemini (Google AI Studio).
 
-Pošle celý review_bundle.txt (súbory s číslami riadkov) a uloží odpoveď
-do review_gemini.md. Prompt je zámerne krátky a s vymenovaným zámerom, aby
-model nehlásil úmyselné rozhodnutia ako chyby.
+Tri režimy:
+  --repo        model si súbory stiahne sám cez `url_context` (najmenej tokenov na vstupe)
+  --batch X     pošle len jednu dávku súborov (pre modely s malým stropom výstupu)
+  (default)     pošle `--bundle` súbor; keď neexistuje, zostaví sa z repa
 
-    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py
-    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py --model gemini-3.1-pro-preview
+Odpoveď sa uloží do `--out` (default review_gemini.md).
+
+    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py --repo
+    .venv\\Scripts\\python.exe -E -s tools/gemini_review.py --batch audio
 """
 from __future__ import annotations
 
@@ -143,8 +146,9 @@ Pravidlá:
 def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
          level: str | None = None, url_tools: bool = False) -> tuple[str, dict]:
     key = api_key()
+    # kľúč patrí do hlavičky: v URL sa dostane do proxy a access logov
     url = (f"https://generativelanguage.googleapis.com/v1beta/models/"
-           f"{model}:generateContent?key={key}")
+           f"{model}:generateContent")
     generation = {"temperature": 0.1, "maxOutputTokens": max_tokens}
     if level:
         generation["thinkingConfig"] = {"thinkingLevel": level}   # low | medium | high
@@ -157,7 +161,8 @@ def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
     if url_tools:
         body["tools"] = [{"url_context": {}}]        # model si súbory otvorí sám
     request = urllib.request.Request(url, json.dumps(body).encode("utf-8"),
-                                     {"Content-Type": "application/json"})
+                                     {"Content-Type": "application/json",
+                                      "x-goog-api-key": key})
     with urllib.request.urlopen(request, timeout=600) as response:
         data = json.loads(response.read().decode("utf-8"))
     candidate = data["candidates"][0]
@@ -168,6 +173,29 @@ def call(model: str, prompt: str, max_tokens: int, thinking: int | None = None,
             if m.get("urlRetrievalStatus", "").endswith("SUCCESS")]
     return text, {"finish": candidate.get("finishReason"),
                   "usage": data.get("usageMetadata", {}), "urls": urls}
+
+
+#: čo ide do automaticky zostaveného bundlu (poradie = dôležitosť)
+BUNDLE_FILES = [
+    "core/pipeline.py", "core/listen.py", "core/stt.py", "core/translate.py",
+    "core/echo.py", "core/playback.py", "core/verify.py", "core/context.py",
+    "core/filters.py", "core/devices.py", "core/naming.py", "core/settings.py",
+    "core/tts.py", "core/dsp.py", "core/loopback.py",
+    "windows_gui.py", "cli_translator.py",
+]
+
+
+def build_bundle() -> str:
+    """Zostaví bundle z živých súborov repa (s číslami riadkov)."""
+    parts: list[str] = []
+    for rel in BUNDLE_FILES:
+        path = ROOT / rel
+        if not path.exists():
+            continue
+        parts.append(f"\n=== {rel} ===")
+        for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            parts.append(f"{no:4d}| {line}")
+    return "\n".join(parts)
 
 
 def main() -> int:
@@ -225,7 +253,12 @@ def main() -> int:
         prompt = BATCH_PROMPT + bundle
         print(f"dávka '{args.batch}': {', '.join(files)}")
     else:
-        bundle = Path(args.bundle).read_text(encoding="utf-8")
+        bundle_path = Path(args.bundle)
+        if not bundle_path.exists():
+            bundle = build_bundle()
+            print(f"bundle sa zostavil z repa ({len(bundle)} znakov)")
+        else:
+            bundle = bundle_path.read_text(encoding="utf-8")
         prompt = PROMPT + bundle
     est = len(prompt) // 4
     cap_out = 32768 if "carbon" in args.model or "argon" in args.model else 65536
@@ -265,8 +298,8 @@ def main() -> int:
         print(f"finish={meta['finish']} think={meta.get('usage', {}).get('thoughtsTokenCount')}")
 
     if not text:
-        print("PRÁZDNA ODPOVEĎ aj po zmenšení rozpočtu — zmenši bundle "
-              "(bundle_core.txt / bundle_gui.txt) alebo použi --thinking 4000")
+        print("PRÁZDNA ODPOVEĎ aj po zmenšení rozpočtu — použi --batch alebo "
+              "--thinking 4000 (celý bundle je pre tento model primalý)")
 
     Path(args.out).write_text(text, encoding="utf-8")
     print(f"uložené: {args.out} ({len(text)} znakov)")
