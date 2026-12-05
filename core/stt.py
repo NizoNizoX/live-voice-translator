@@ -19,6 +19,12 @@ import wave
 import numpy as np
 import requests
 
+#: jedno spojenie pre celý proces: nový TLS handshake na každú vetu je
+#: 2-3 x za repliku a pri cieli ~2 s je to 100-300 ms, ktoré netreba platiť
+SESSION = requests.Session()
+_adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8)
+SESSION.mount("https://", _adapter)
+
 from .dsp import resample_fft
 from .settings import api_key
 
@@ -99,6 +105,8 @@ class GroqSTT:
         self.key = (key if key is not None else api_key("GROQ_API_KEY")).strip()
         self.model = model
         self.timeout = timeout
+        #: kým beží cooldown, Groq sa vôbec nevolá (viď 429 nižšie)
+        self._cooldown_until = 0.0
 
     def transcribe(self, audio: np.ndarray, samplerate: int, language: str = "sk",
                    prompt_text: str = "") -> str:
@@ -107,6 +115,10 @@ class GroqSTT:
         wav = to_wav_bytes(audio, samplerate)
         if len(wav) <= 44:
             raise STTError("Nahrávka je prázdna.")
+        if time.monotonic() < self._cooldown_until:
+            raise RateLimited(
+                f"Groq je v cooldowne ešte {self._cooldown_until - time.monotonic():.0f} s "
+                "(po 429) - skúšam lokálny model.")
         if not BUCKET.acquire():
             raise RateLimited(
                 f"Vlastné tempo STT ({BUCKET.per_minute}/min) je vyčerpané - "
@@ -124,7 +136,7 @@ class GroqSTT:
 
         for attempt in range(3):
             try:
-                res = requests.post(
+                res = SESSION.post(
                     GROQ_URL,
                     headers={"Authorization": f"Bearer {self.key}",
                              "User-Agent": "live-voice-translator/1.0"},
@@ -138,15 +150,17 @@ class GroqSTT:
             if res.status_code == 200:
                 return self._parse(res, audio_seconds=len(audio) / float(samplerate or 1))
             if res.status_code == 429:
-                if attempt == 2:
-                    raise RateLimited("Groq 429: limit vyčerpaný.")
+                # po prvom 429 nemá zmysel skúšať to isté 3x: každý pokus je
+                # ďalšia sekunda latencie. Radšej 45 s rovno lokálny model.
                 header = res.headers.get("retry-after")
                 try:
-                    wait = float(str(header).rstrip("s")) if header else 5.0
+                    wait = float(str(header).rstrip("s")) if header else 0.0
                 except ValueError:
-                    wait = 5.0
-                time.sleep(max(1.0, min(wait, 10.0)))
-                continue
+                    wait = 0.0
+                self._cooldown_until = time.monotonic() + max(30.0, min(wait, 60.0))
+                raise RateLimited(
+                    f"Groq 429: limit vyčerpaný, {self._cooldown_until - time.monotonic():.0f} s "
+                    "sa nepýtam a idem na lokálny model.")
             raise STTError(f"STT HTTP {res.status_code}: {res.text[:200]}")
         raise RateLimited("Groq 429: limit vyčerpaný.")
 

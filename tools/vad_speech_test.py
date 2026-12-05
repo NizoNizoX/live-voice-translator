@@ -27,7 +27,12 @@ from core.settings import LISTEN_PRESETS  # noqa: E402
 
 def main() -> int:
     spk = next(d for d in dv.outputs() if "Speakers" in d.name and d.hostapi == "Windows WASAPI")
-    hp = next(d for d in dv.outputs() if "Headphones" in d.name and d.hostapi == "Windows WASAPI")
+    outs = dv.outputs()
+    if not outs:
+        print("(na stroji nie je výstup - test sa nedá spustiť)")
+        return 0
+    # test meria VAD/filter, nie konkrétny headset - vezmi ľubovoľný WASAPI výstup
+    hp = next((d for d in outs if d.hostapi == "Windows WASAPI"), outs[0])
     listener = Listener(source=lb.LoopbackStream("Speakers (Realtek(R) Audio)"),
                         **LISTEN_PRESETS["fast"])
     pipe = VoicePipeline()

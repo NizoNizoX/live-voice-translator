@@ -16,7 +16,9 @@ from __future__ import annotations
 import re
 import unicodedata
 
-NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
+NUM_RE = re.compile(r"\d+(?:[.,]\d+)*")
+#: "1,200" / "1.200" / "1 200" = tisícové oddeľovače, nie desatinná časť
+THOUSANDS_RE = re.compile(r"^\d{1,3}(?:[.,]\d{3})+$")
 
 #: tvary, ktoré sa v hovore reálne vyskytujú (nominatív + najčastejšie pády)
 WEEKDAYS: dict[str, tuple[tuple[str, ...], ...]] = {
@@ -57,12 +59,32 @@ MONTHS: dict[str, tuple[tuple[str, ...], ...]] = {
 }
 
 NEGATION = {
-    "sk": re.compile(r"\b(nie|nie je|nie sú|nemôž\w*|nebud\w*|nemá\w*|nikdy|žiadn\w*|bez)\b", re.I),
-    "cs": re.compile(r"\b(ne|není|nemůž\w*|nebud\w*|nikdy|žádn\w*|bez)\b", re.I),
-    "en": re.compile(r"\b(not|no|never|without|cannot|can't|won't|don't|doesn't|"
-                     r"isn't|aren't|didn't|nothing|nobody)\b", re.I),
-    "de": re.compile(r"\b(nicht|kein\w*|nie|niemals|ohne)\b", re.I),
+    # vzory sú bez diakritiky, lebo hľadáme v `_fold()` texte
+    "sk": re.compile(r"\b(nie|nemoz\w*|nebud\w*|nema\w*|nikdy|ziadn\w*|bez)\b"),
+    "cs": re.compile(r"\b(ne|neni|nemuz\w*|nebud\w*|nikdy|zadn\w*|bez)\b"),
+    "en": re.compile(r"\b(not|no(?!\s+(?:problem|worries|worry|thanks|thank|doubt))"
+                     r"|never|without|cannot|can t|won t|don t|doesn t|"
+                     r"isn t|aren t|didn t|nothing|nobody)\b"),
+    "de": re.compile(r"\b(nicht|kein\w*|nie|niemals|ohne)\b"),
 }
+
+
+#: zdvorilostné frázy, ktoré obsahujú slovo negácie, ale nič nepopierajú.
+#: Odstraňujú sa z textu skôr, než sa hľadá negácia - inak „No problem"
+#: a „Žiadny problém" vyzerajú ako pribudnutá negácia a platí sa oprava.
+COURTESY = {
+    "sk": ("ziadny problem", "ziadne problemy", "nie je problem", "ziadna starost"),
+    "en": ("no problem", "no problems", "no worries", "no doubt", "no thanks"),
+    "cs": ("zadny problem", "zadne problemy", "neni problem"),
+    "de": ("kein problem", "keine ursache"),
+}
+
+
+def _strip_courtesy(text: str, lang: str) -> str:
+    folded = _fold(text)
+    for phrase in COURTESY.get(lang, COURTESY["en"]):
+        folded = re.sub(rf"\b{re.escape(phrase)}\b", " ", folded)
+    return folded
 
 
 def _fold(text: str) -> str:
@@ -73,8 +95,20 @@ def _fold(text: str) -> str:
     return " ".join(text.split())
 
 
+def _num_key(token: str) -> str:
+    """Kanonický tvar čísla: „1,200", „1.200" aj „1200" sú to isté.
+
+    Bez toho kontrolór hlási „číslo 1.200 chýba", hoci preklad má 1200 -
+    a platí sa ďalší celý preklad za vetu, ktorá bola v poriadku.
+    """
+    token = token.strip()
+    if THOUSANDS_RE.match(token):
+        return token.replace(",", "").replace(".", "")
+    return token.replace(",", ".")
+
+
 def _numbers(text: str) -> set[str]:
-    return {m.group(0).replace(",", ".") for m in NUM_RE.finditer(text or "")}
+    return {_num_key(m.group(0)) for m in NUM_RE.finditer(text or "")}
 
 
 def _has_any(forms: tuple[str, ...], folded_text: str) -> bool:
@@ -109,8 +143,10 @@ def check(src_text: str, tgt_text: str, src_lang: str, tgt_lang: str) -> list[st
             if not _has_any(target_forms[idx], folded_tgt):
                 problems.append(f"{label} „{table[src_lang][idx][0]}\" chýba")
 
-    src_neg = bool(NEGATION.get(src_lang, NEGATION["en"]).search(src_text or ""))
-    tgt_neg = bool(NEGATION.get(tgt_lang, NEGATION["en"]).search(tgt_text or ""))
+    src_plain = _strip_courtesy(src_text or "", src_lang)
+    tgt_plain = _strip_courtesy(tgt_text or "", tgt_lang)
+    src_neg = bool(NEGATION.get(src_lang, NEGATION["en"]).search(src_plain))
+    tgt_neg = bool(NEGATION.get(tgt_lang, NEGATION["en"]).search(tgt_plain))
     if src_neg and not tgt_neg:
         problems.append("stratila sa negácia")
     if tgt_neg and not src_neg:

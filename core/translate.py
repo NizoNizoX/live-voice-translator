@@ -1,7 +1,8 @@
-"""Preklad textu: Gemini 4 Hydrogen (default) alebo DeepSeek.
+"""Preklad textu: DeepSeek (default, medián 0,57 s) alebo Gemini 4 Hydrogen.
 
-Hydrogen je pri rovnakej kvalite rýchlejší a lacnejší; DeepSeek zostáva ako
-záložná cesta, keď Gemini zlyhá (limit, výpadok).
+Namerané na tej istej vete: DeepSeek 0,57 s, Hydrogen 2,01 s (medián z 5 behov),
+preto je default DeepSeek. Hydrogen sa zapne cez `translator_backend: gemini`;
+vtedy je DeepSeek záložná cesta, keď Gemini zlyhá (limit, výpadok).
 """
 from __future__ import annotations
 
@@ -9,13 +10,17 @@ import re
 
 import requests
 
+SESSION = requests.Session()
+SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=8))
+
 from .settings import LANGS, api_key
 
 BASE_URL = "https://api.deepseek.com/v1"
 MODEL = "deepseek-chat"
 
+#: kľúč ide v hlavičke, nie v URL - v URL sa dostane do proxy a access logov
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
-              "{model}:generateContent?key={key}")
+              "{model}:generateContent")
 GEMINI_MODEL = "gemini-4-hydrogen"
 
 
@@ -104,7 +109,7 @@ class DeepSeekTranslator:
             "stream": False,
         }
         try:
-            res = requests.post(
+            res = SESSION.post(
                 f"{self.base_url}/chat/completions",
                 headers={
                     "Content-Type": "application/json",
@@ -158,10 +163,11 @@ class GeminiTranslator:
                           "parts": [{"text": _user_message(text, history, correction)}]}],
             "generationConfig": generation,
         }
-        url = GEMINI_URL.format(model=self.model, key=self.key)
+        url = GEMINI_URL.format(model=self.model)
         try:
-            res = requests.post(url, json=payload, timeout=self.timeout,
-                                headers={"Content-Type": "application/json"})
+            res = SESSION.post(url, json=payload, timeout=self.timeout,
+                               headers={"Content-Type": "application/json",
+                                        "x-goog-api-key": self.key})
         except requests.RequestException as exc:
             raise TranslateError(f"Preklad: spojenie zlyhalo ({exc})") from exc
         if res.status_code != 200:
@@ -200,7 +206,8 @@ class FallbackTranslator:
 def make_translator(cfg: dict | None = None, on_warn=None):
     """Podľa konfigurácie: `translator_backend` = gemini | deepseek | auto."""
     cfg = cfg or {}
-    backend = str(cfg.get("translator_backend", "gemini")).lower()
+    # default musí sedieť s DEFAULT_CONFIG["translator_backend"] = "deepseek"
+    backend = str(cfg.get("translator_backend", "deepseek")).lower()
     glossary = cfg.get("glossary") or {}
     gemini = GeminiTranslator(model=cfg.get("translator_model", GEMINI_MODEL),
                               glossary=glossary)

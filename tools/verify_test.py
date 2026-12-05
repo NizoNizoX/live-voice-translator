@@ -18,6 +18,37 @@ except Exception:
 from core.verify import check, hint
 
 
+def test_review_items() -> list[str]:
+    """Nálezy z review a9b06b8: falošné poplachy, ktoré stoja peniaze."""
+    import core.verify as V
+    bad: list[str] = []
+
+    def expect(name: str, src: str, tgt: str, src_lang: str, tgt_lang: str,
+               want_problems: bool) -> None:
+        got = V.check(src, tgt, src_lang, tgt_lang)
+        is_bad = bool(got)
+        mark = "ok " if is_bad == want_problems else "CHYBA"
+        print(f"  {mark} {name}: {got or 'bez nálezov'}")
+        if is_bad != want_problems:
+            bad.append(name)
+
+    # „No problem" nie je negácia - preklad nesmie hlásiť stratu negácie
+    expect("No problem -> Žiadny problém", "No problem, I will send it.",
+           "Žiadny problém, pošlem to.", "en", "sk", False)
+    # skutočná negácia sa stratiť nesmie
+    expect("no -> neposielam", "No, I will not send it.",
+           "Áno, pošlem to.", "en", "sk", True)
+    # tisícový oddeľovač: 1,200 = 1200
+    expect("1,200 vs 1200", "The price is 1,200 euros.",
+           "Cena je 1200 eur.", "en", "sk", False)
+    expect("1.200 vs 1200", "Cena je 1.200 eur.",
+           "The price is 1200 euros.", "sk", "en", False)
+    # skutočná strata čísla sa musí chytiť
+    expect("stratené číslo", "The price is 1,200 euros.",
+           "Cena je dohodnutá.", "en", "sk", True)
+    return bad
+
+
 def main() -> int:
     ok = True
     cases = [
@@ -43,8 +74,11 @@ def main() -> int:
         print(f"  {'ok ' if good else 'CHYBA'} {name}: {problems or 'bez problému'}")
 
     print(f"\n  pokyn pre opravu: {hint(['deň „piatok\" chýba'])}")
+    print("### nálezy z review a9b06b8")
+    bad = test_review_items()
+
     print("VYSLEDOK:", "OK" if ok else "CHYBA")
-    return 0 if ok else 1
+    return 0 if ok and not bad else 1
 
 
 if __name__ == "__main__":

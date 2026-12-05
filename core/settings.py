@@ -51,20 +51,9 @@ DEFAULT_CONFIG = {
     "src_lang": "sk",
     "tgt_voice": "en-US-AriaNeural",
     "bypass": False,
-    "global_hotkey": False,
     "sample_rate": 16000,
-    #: režim počúvania protistrany (hovor -> ty)
-    "mode": "ptt",                  # "ptt" alebo "listen"
-    "listen_input_name": "",
-    "listen_input_hostapi": "",
-    "listen_lang": "en",
-    "listen_voice": "sk-SK-LukasNeural",
-    "listen_preset": "fast",         # fast | balanced | calm
-    "talk_mic_name": "",
-    "talk_mic_hostapi": "",
-    "talk_out_name": "",
-    "talk_out_hostapi": "",
-    "talk_voice": "en-US-AndrewNeural",
+    #: VAD preset oboch kanálov: fast | balanced | calm
+    "listen_preset": "fast",
     "stt_provider": "auto",
     "translator_backend": "deepseek",           # deepseek (0,57 s) | gemini (2,0 s)
     "translator_model": "gemini-4-hydrogen",
