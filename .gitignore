@@ -24,3 +24,11 @@ lib/
 runtime/
 myenv/
 venv/
+
+# výstupy testov a odpad z vývoja (regenerovateľné, nepatria do gitu)
+bundle_*.txt
+review_*.md
+dialog_*.json
+dialog_test_*.json
+.hermes-tmp.*
+*.log

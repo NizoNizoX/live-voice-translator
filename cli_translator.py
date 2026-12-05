@@ -166,9 +166,23 @@ def main() -> int:
         state["rec"] = False
         with lock:
             captured = list(frames)
-        print("\r⏳ spracúvam…                      ")
+            frames.clear()
+        if state.get("busy"):
+            print("\r(predošlá veta sa ešte spracúva - nová sa zahodila)   ")
+            return
         audio = np.concatenate(captured).reshape(-1) if captured else np.zeros(0, np.float32)
-        run(audio, samplerate)
+        # STT + preklad + TTS trvajú sekundy; v hook vlákne by zablokovali
+        # klávesnicu a druhé stlačenie Space by sa stratilo
+        state["busy"] = True
+
+        def work() -> None:
+            try:
+                print("\r⏳ spracúvam…                      ")
+                run(audio, samplerate)
+            finally:
+                state["busy"] = False
+
+        threading.Thread(target=work, daemon=True).start()
 
     keyboard.on_press_key("space", on_press, suppress=False)
     keyboard.on_release_key("space", on_release)

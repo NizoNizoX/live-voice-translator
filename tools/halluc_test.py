@@ -50,7 +50,12 @@ def unit_cases() -> bool:
 def play_case(gain: float, label: str) -> None:
     """Pustí 'Ďakujem.' do reproduktorov a spracuje ho ako výpoveď."""
     spk = next(d for d in dv.outputs() if "Speakers" in d.name and d.hostapi == "Windows WASAPI")
-    hp = next(d for d in dv.outputs() if "Headphones" in d.name and d.hostapi == "Windows WASAPI")
+    outs = dv.outputs()
+    if not outs:
+        print("(na stroji nie je výstup - test sa nedá spustiť)")
+        return 0
+    # test meria VAD/filter, nie konkrétny headset - vezmi ľubovoľný WASAPI výstup
+    hp = next((d for d in outs if d.hostapi == "Windows WASAPI"), outs[0])
     mp3 = tts_mod.synthesize("Ďakujem.", "sk-SK-LukasNeural")
     audio, sr = tts_mod.decode(mp3)
     scaled = np.clip(audio * gain, -1.0, 1.0)
