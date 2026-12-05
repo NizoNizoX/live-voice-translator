@@ -75,11 +75,11 @@ def test_pipeline() -> bool:
     class StubSTT:
         last_backend = "groq"
 
-        def transcribe(self, audio, samplerate, language="sk"):
+        def transcribe(self, audio, samplerate, language="sk", prompt_text=""):
             return "Toto je testovacia veta."
 
     class StubTranslator:
-        def translate(self, text, src, tgt):
+        def translate(self, text, src, tgt, history="", correction=""):
             return "This is a test sentence."
 
     real_syn, real_dec, real_play = TTS.synthesize, TTS.decode, TTS.play

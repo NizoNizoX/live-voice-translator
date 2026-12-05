@@ -74,6 +74,16 @@ def output_items() -> list[tuple[str, tuple]]:
 
 
 # -------------------------------------------------------------------- kanál
+def preset_of(cfg: dict | None) -> dict:
+    """Režim počúvania podľa konfigurácie (fast/balanced/calm).
+
+    Predtým bol „fast" napevno, takže `listen_preset` v konfigurácii bol mŕtvy
+    údaj a režim sa nedal zmeniť.
+    """
+    name = str((cfg or {}).get("listen_preset") or "fast")
+    return LISTEN_PRESETS.get(name, LISTEN_PRESETS["fast"])
+
+
 class ChannelRunner:
     """Jeden kanál: buď prekladá, alebo len presúva zvuk (bypass).
 
@@ -127,7 +137,31 @@ class ChannelRunner:
         if na == nb:
             return True
         short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
-        return len(short) >= 8 and long_.startswith(short)
+        if len(short) >= 8 and long_.startswith(short):
+            return True
+        # „Speakers (Realtek(R) Audio)" vs „Speakers (Realtek High Definition
+        # Audio)": to isté zariadenie, ale ani jeden názov nie je prefixom
+        # druhého. Preto sa porovnávajú slová bez vaty a spoločný začiatok.
+        common = 0
+        for x, y in zip(short, long_):
+            if x != y:
+                break
+            common += 1
+        if common >= 12:
+            return True
+        # pozor: "microphone" a "speakers" sa NEodstraňujú - práve ony
+        # rozlišujú vstup od výstupu (inak by sa mikrofón rovnal repráku)
+        stop = {"audio", "output", "input", "vystup", "vstup", "wasapi",
+                "default", "zarizeni", "zariadenie", "device"}
+        ta = {t for t in re.split(r"[^\w]+", short) if t and t not in stop and len(t) > 1}
+        tb = {t for t in re.split(r"[^\w]+", long_) if t and t not in stop and len(t) > 1}
+        if ta and tb:
+            jaccard = len(ta & tb) / len(ta | tb)
+            if jaccard >= 0.6:
+                return True
+        # ak si nie sme istí, radšej True: falošné stíšenie mikrofónu je menšia
+        # škoda než slučka, v ktorej si kanály prekladajú samy seba
+        return False
 
     def configure(self, spec: tuple, src_lang: str, voice: str,
                   out_index: int | None, preset: dict, bypass: bool) -> None:
@@ -181,7 +215,9 @@ class ChannelRunner:
         # konfigurácia sa odovzdáva pri štarte: starý worker, ktorý ešte
         # dobieha (napr. v HTTP volaní po join timeout), inak prehrá do NOVÉHO
         # zariadenia novým hlasom
-        cfg = (self.src_lang, self.voice, self.out_index, self.echo_risk)
+        # playback patrí do snapshotu: starý worker, ktorý sa spamätá po
+        # join-timeoute, nesmie prehrať starú vetu do NOVEJ fronty/zariadenia
+        cfg = (self.src_lang, self.voice, self.out_index, self.echo_risk, self.playback)
         self.worker = threading.Thread(target=self._work_loop, args=(listener, q, stop_ev, cfg),
                                        daemon=True)
         self.thread.start()
@@ -233,7 +269,7 @@ class ChannelRunner:
 
     def _work_loop(self, listener: Listener, q: queue.Queue,
                    stop_ev: threading.Event, cfg: tuple) -> None:
-        src_lang, voice, out_index, echo_risk = cfg
+        src_lang, voice, out_index, echo_risk, playback = cfg
         # stop_ev je vlastný tomuto spusteniu: self._stop sa pri reštarte
         # prepíše novým (nenastaveným) eventom a staré vlákno by bežalo ďalej
         while not stop_ev.is_set():
@@ -253,7 +289,7 @@ class ChannelRunner:
                     utterance.audio, utterance.samplerate, src_lang, voice,
                     out_index,
                     emit=lambda stage, text: self.emit(("stage", self.name, stage, text)),
-                    on_play=on_play, playback=self.playback,
+                    on_play=on_play, playback=playback,
                     echo=self.echo, channel=self.name, repeats=self.repeats,
                     context=self.context)
             except Exception as exc:
@@ -596,8 +632,8 @@ class MainWindow(QMainWindow):
             w["state"].setStyleSheet("color:#f4776b; font-weight:bold;")
             return
         runner.configure(spec, w["lang"].currentData() or "sk",
-                         w["voice"].currentData() or "en-US-AriaNeural",
-                         out[0], LISTEN_PRESETS["fast"], self.bypass)
+                          w["voice"].currentData() or "en-US-AriaNeural",
+                          out[0], preset_of(self.cfg), self.bypass)
         runner.start()
         w["state"].setText("● beží" if runner.running else "○ nebeží")
         w["state"].setStyleSheet("color:#7dd3a0; font-weight:bold;"

@@ -36,15 +36,21 @@ class EchoGuard:
         self._lock = threading.Lock()
         self._spoken: list[tuple[float, str, str]] = []      # (čas, kanál, text)
 
-    def register(self, channel: str, text: str) -> None:
-        """Zapamätá prehraný text (volá sa pri odovzdaní do prehrávania)."""
+    def register(self, channel: str, text: str, duration: float = 0.0) -> None:
+        """Zapamätá prehraný text; platí `duration + window` od tejto chvíle.
+
+        Volá sa až v okamihu, keď zvuk naozaj začína hrať (nie pri zaradení do
+        fronty) a s dĺžkou zvuku: veta, ktorá znie 7 s, je počuť ešte po svojom
+        skončení. Bez toho guard pri fronte zabudne skôr, než sa veta prehrá.
+        """
         norm = _norm(text)
         if len(norm) < 4:
             return
         now = time.monotonic()
+        expiry = now + max(0.0, float(duration)) + self.window
         with self._lock:
-            self._spoken.append((now, channel, norm))
-            self._spoken = [x for x in self._spoken if now - x[0] <= self.window][-40:]
+            self._spoken.append((expiry, channel, norm))
+            self._spoken = [x for x in self._spoken if x[0] >= now][-40:]
 
     def is_echo(self, channel: str, text: str) -> bool:
         """True = text je ozvena prehratia z INÉHO kanála."""
@@ -53,7 +59,7 @@ class EchoGuard:
             return False
         now = time.monotonic()
         with self._lock:
-            self._spoken = [x for x in self._spoken if now - x[0] <= self.window]
+            self._spoken = [x for x in self._spoken if x[0] >= now]
             recent = [(t, ch, txt) for t, ch, txt in self._spoken if ch != channel]
         for _t, _ch, spoken in recent:
             if norm == spoken:
