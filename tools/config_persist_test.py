@@ -41,13 +41,29 @@ def main() -> int:
     real_before = json.loads(REAL.read_text(encoding="utf-8")) if REAL.exists() else {}
 
     tmp = Path(tempfile.gettempdir()) / "lvt_persist_test.json"
+    # zariadenia sa berú živé z combov appky: loopback je reťazec, mikrofón
+    # dvojica (názov, hostAPI). Napevno napísané názvy prestanú po premenovaní
+    # headsetu platiť a test padá na niečom inom, než čo meria.
+    import windows_gui as GUI
+    in_items = GUI.input_items()
+    out_items = GUI.output_items()
+    # data vstupe: ("dev", index, name, hostapi) alebo ("loopback", nazov)
+    loopbacks = [d[1] for _l, d in in_items if d[0] == "loopback"]
+    mics = [d for _l, d in in_items if d[0] == "dev"]
+    if not loopbacks or not mics or not out_items:
+        print("  (na stroji chýba vstup/výstup - test sa nedá spustiť)")
+        return 0
+    mic = mics[0]
+    loop_name = loopbacks[0]
+    out_dev = out_items[0][1]
+    cable = next((d for _l, d in out_items if "CABLE Input" in str(d[1])), out_dev)
     saved = {
-        "ch1_in": ["Headset (LAMAX Blaze2)", "Windows WASAPI"],
-        "ch1_out": ["CABLE Input (VB-Audio Virtual Cable)", "Windows WASAPI"],
+        "ch1_in": [mic[2], mic[3]],
+        "ch1_out": [cable[1], cable[2]],
         "ch1_lang": "sk", "ch1_voice": "en-US-AriaNeural",
-        "ch2_in": "Speakers (Realtek(R) Audio)",
-        "ch2_out": ["Headphones (LAMAX Blaze2)", "Windows WASAPI"],
-        "ch2_lang": "en", "ch2_voice": "sk-SK-LukasNeural",
+        "ch2_in": loop_name,
+        "ch2_out": [out_dev[1], out_dev[2]],
+        "ch2_lang": "en", "ch2_voice": "en-US-AriaNeural",
         "stt_provider": "groq", "bypass": False,
     }
     tmp.write_text(json.dumps(saved, indent=2), encoding="utf-8")

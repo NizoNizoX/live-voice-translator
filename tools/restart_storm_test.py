@@ -32,7 +32,12 @@ EN = "The contract is ready for signature, please confirm the date."
 
 def main() -> int:
     spk = next(d for d in dv.outputs() if "Speakers" in d.name and d.hostapi == "Windows WASAPI")
-    hp = next(d for d in dv.outputs() if "Headphones" in d.name and d.hostapi == "Windows WASAPI")
+    outs = dv.outputs()
+    if not outs:
+        print("(na stroji nie je výstup - test sa nedá spustiť)")
+        return 0
+    # ľubovoľný výstup: test meria reštarty kanálov, nie konkrétny headset
+    hp = next((d for d in outs if d.hostapi == "Windows WASAPI"), outs[0])
 
     results: list = []
 

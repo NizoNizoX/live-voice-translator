@@ -209,19 +209,28 @@ class VoicePipeline:
         t0 = time.perf_counter()
         try:
             # najprv syntéza, potom prehratie: `on_play` dostane presnú dĺžku,
-            # aby sa dalo pozastaviť počúvanie len na čas prehrávania
-            if echo is not None:
-                echo.register(channel, res.translation)
+            # aby sa dalo pozastaviť počúvanie len na čas prehrávania.
+            # Ozvena sa registruje až keď zvuk naozaj začne hrať - inak by sa
+            # do pamäte dostala aj veta, ktorú TTS nezvládol alebo fronta zahodila.
             mp3 = tts_mod.synthesize(res.translation, voice)
             samples, sr = tts_mod.decode(mp3)
             duration = len(samples) / float(sr) if sr else 0.0
-            if play_audio and playback is not None:
-                # prehratie ide do vlastného vlákna: worker berie ďalšiu vetu
-                # hneď, namiesto čakania 7 s na koniec zvuku
-                playback.submit(samples, sr, out_device, gain, duration)
-            else:
+            def _starts_now() -> None:
+                """Zvuk práve začína hrať: ozvena + stíšenie mikrofónu."""
+                if echo is not None:
+                    echo.register(channel, res.translation, duration)
                 if on_play:
                     on_play(duration)
+
+            if play_audio and playback is not None:
+                # prehratie ide do vlastného vlákna: worker berie ďalšiu vetu
+                # hneď, namiesto čakania 7 s na koniec zvuku. Callback ide do
+                # fronty spolu s vetou, aby sa spustil až pri skutočnom prehratí
+                # (fronta môže mať zdržanie desiatky sekúnd).
+                playback.submit(samples, sr, out_device, gain, duration,
+                                on_play=_starts_now)
+            else:
+                _starts_now()
                 if play_audio:
                     tts_mod.play(samples, sr, out_device, gain=gain)
         except TTSError as exc:

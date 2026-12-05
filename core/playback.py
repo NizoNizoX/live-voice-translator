@@ -25,7 +25,7 @@ class PlaybackQueue:
     """Poradové prehrávanie v samostatnom vlákne."""
 
     def __init__(self, on_start: Callable[[float], None] | None = None,
-                 log: Callable[[str, str], None] | None = None) -> None:
+                 log: Callable[[str, str], None] | None = None) -> None:  # noqa: D401
         self._q: queue.Queue = queue.Queue(maxsize=MAX_QUEUE)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -55,16 +55,24 @@ class PlaybackQueue:
 
     # --- fronta
     def submit(self, samples: np.ndarray, samplerate: int, device: int | None,
-               gain: float = 1.0, duration: float = 0.0) -> bool:
+               gain: float = 1.0, duration: float = 0.0,
+               on_play: Callable[[], None] | None = None) -> bool:
+        """Zaradí vetu do fronty; `on_play` sa zavolá tesne pred prehratím.
+
+        Callback patrí sem, nie do pipeline: fronta môže mať 40 s zdržanie a len
+        tu je známe, kedy zvuk skutočne začne. Na tom závisí mute mikrofónu aj
+        okno proti ozvene.
+        """
+        item = (samples, int(samplerate), device, float(gain), float(duration), on_play)
         try:
-            self._q.put_nowait((samples, int(samplerate), device, float(gain), float(duration)))
+            self._q.put_nowait(item)
             return True
         except queue.Full:
             # preklad je rýchlejší než reč: najstaršia veta sa zahodí, aby
             # prehrávanie nezostalo pozadu o desiatky sekúnd
             try:
                 self._q.get_nowait()
-                self._q.put_nowait((samples, int(samplerate), device, float(gain), float(duration)))
+                self._q.put_nowait(item)
                 self.dropped += 1
                 if self._log:
                     self._log("Prehrávanie nestíha — najstaršia veta zahodená", "#f5b455")
@@ -86,9 +94,11 @@ class PlaybackQueue:
                 continue
             if item is None:
                 return
-            samples, samplerate, device, gain, duration = item
+            samples, samplerate, device, gain, duration, on_play = item
             try:
-                if self._on_start is not None:
+                if on_play is not None:
+                    on_play()
+                elif self._on_start is not None:
                     self._on_start(duration)
                 tts_mod.play(samples, samplerate, device, gain=gain)
                 self.played += 1
