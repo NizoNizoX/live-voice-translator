@@ -38,9 +38,15 @@ class Device:
 #: Výstup: WASAPI má najnižšiu latenciu; ak neprijme frekvenciu, náš kód
 #: prevzorkuje, takže je bezpečný aj tam.
 HOST_PREF = {
-    "input": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
-    "output": ("Windows WASAPI", "Windows DirectSound", "MME", "Windows WDM-KS"),
+    "input": ("Windows WASAPI", "Windows DirectSound", "MME"),
+    "output": ("Windows WASAPI", "Windows DirectSound", "MME"),
 }
+
+#: Host API, ktoré sounddevice v blocking režime nevie otvoriť. WDM-KS vráti
+#: „Blocking API not supported yet" pri každom zariadení (overené na všetkých
+#: 6 WDM-KS výstupoch tohto stroja) - v zozname by len mástli a náhrada
+#: vybraná podľa názvu na nich spadla.
+UNUSABLE_HOSTAPIS = {"Windows WDM-KS"}
 
 
 def _hostapi_name(index: int) -> str:
@@ -61,11 +67,14 @@ def list_devices() -> list[Device]:
         max_out = int(dev.get("max_output_channels") or 0)
         if not max_in and not max_out:
             continue
+        api = _hostapi_name(int(dev.get("hostapi") or 0))
+        if api in UNUSABLE_HOSTAPIS:
+            continue
         out.append(
             Device(
                 index=idx,
                 name=str(dev.get("name") or f"device {idx}"),
-                hostapi=_hostapi_name(int(dev.get("hostapi") or 0)),
+                hostapi=api,
                 max_in=max_in,
                 max_out=max_out,
                 default_sr=int(dev.get("default_samplerate") or 44100),

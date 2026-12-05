@@ -17,6 +17,7 @@ Audio cesty sú oddelené, spracovanie je sériové — presnejšie je teda
 |---|---|
 | kanály | dva nezávislé, oba bežia stále; každý má vlastný vstup, jazyk, hlas a výstup |
 | vstupy | mikrofóny, virtuálne káble, **WASAPI loopback** ktoréhokoľvek reproduktora (netreba druhý kábel) |
+| zoznam zariadení | WDM-KS sa nezobrazuje: sounddevice (blocking API) ho nevie otvoriť — `Blocking API not supported yet` |
 | jazyky | sk / en / de / cs na vstupe; cieľový jazyk určuje zvolený hlas |
 | hlasy | 10 neurónových hlasov Edge TTS (2 sk, 4 en, 2 de, 2 cs) |
 | bypass | jedno tlačidlo: vstup → výstup bez rozpoznávania a syntézy |
@@ -168,6 +169,7 @@ Namerané výsledky:
 .venv\Scripts\python.exe tools\halluc_test.py           :: filter halucinácií
 .venv\Scripts\python.exe tools\tts_latency_test.py      :: latencia syntézy
 .venv\Scripts\python.exe tools\loopback_test.py         :: WASAPI loopback
+.venv\Scripts\python.exe tools\devices_list_test.py    :: zoznam zariadení (--probe otvorí stream)
 ```
 
 Diagnostika audia, keď „mikrofón nejde":

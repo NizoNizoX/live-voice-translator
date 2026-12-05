@@ -521,36 +521,73 @@ class MainWindow(QMainWindow):
             saved_in = self.cfg.get(f"{key}_in")
             if saved_in:
                 if not self._select_in(w["in"], saved_in):
+                    self._pick_fallback(w["in"], defaults[key]["in"], "input")
+                    chosen = w["in"].currentText()
                     self.log(f"{key}: uložený vstup {saved_in} nie je pripojený — "
-                             f"používam náhradu (uložená voľba zostáva)", "#f5b455")
-                    self._pick_by_name(w["in"], defaults[key]["in"])
+                             f"používam „{chosen}“ (uložená voľba zostáva)",
+                             "#f5b455")
             else:
-                self._pick_by_name(w["in"], defaults[key]["in"])
+                self._pick_fallback(w["in"], defaults[key]["in"], "input")
             idx = w["lang"].findData(self.cfg.get(f"{key}_lang", src_lang))
             if idx >= 0:
                 w["lang"].setCurrentIndex(idx)
             saved_out = self.cfg.get(f"{key}_out")
             if saved_out:
                 if not self._select_out(w["out"], saved_out):
+                    self._pick_fallback(w["out"], defaults[key]["out"], "output")
+                    chosen = w["out"].currentText()
                     self.log(f"{key}: uložený výstup {saved_out} nie je pripojený — "
-                             f"používam náhradu (uložená voľba zostáva)", "#f5b455")
-                    self._pick_by_name(w["out"], defaults[key]["out"])
+                             f"používam „{chosen}“ (uložená voľba zostáva)",
+                             "#f5b455")
             else:
-                self._pick_by_name(w["out"], defaults[key]["out"])
+                self._pick_fallback(w["out"], defaults[key]["out"], "output")
             idx = w["voice"].findData(self.cfg.get(f"{key}_voice", voice))
             if idx >= 0:
                 w["voice"].setCurrentIndex(idx)
             for combo in (w["in"], w["lang"], w["out"], w["voice"]):
                 combo.blockSignals(False)
 
-    @staticmethod
-    def _pick_by_name(combo: QComboBox, needles: tuple[str, ...]) -> None:
-        """Vyber prvú položku, ktorej text obsahuje niektoré z kľúčových slov."""
+    #: slová, podľa ktorých je zariadenie virtuálny kábel (VB-CABLE, VoiceMeeter)
+    VIRTUAL_MARKERS = ("cable", "vb-audio", "virtual", "voicemeeter")
+
+    @classmethod
+    def _pick_fallback(cls, combo: QComboBox, needles: tuple[str, ...], kind: str) -> None:
+        """Náhrada za chýbajúce zariadenie.
+
+        Poradie: kľúčové slová (to je zámer kanála — kanál 1 ide do CABLE Input,
+        kanál 2 do slúchadiel) → systémový default → prvý použiteľný.
+
+        Virtuálny kábel je zámer, nie náhrada: keď slúchadlá zmiznú, prehrávať
+        preklad do „CABLE In" znamená, že ho nikto nepočuje (a pri loopbacku
+        vzniká slučka). Preto sa kábel berie až vtedy, keď nič iné nie je.
+        """
+        def is_virtual(i: int) -> bool:
+            text = combo.itemText(i).lower()
+            return any(marker in text for marker in cls.VIRTUAL_MARKERS)
+
         for needle in needles:
             for i in range(combo.count()):
                 if needle in combo.itemText(i).lower():
                     combo.setCurrentIndex(i)
                     return
+
+        try:
+            default_idx = sd.default.device[0 if kind == "input" else 1]
+        except Exception:
+            default_idx = -1
+        for i in range(combo.count()):
+            data = combo.itemData(i)
+            if isinstance(data, tuple) and data and isinstance(data[0], int) \
+                    and data[0] == default_idx and not is_virtual(i):
+                combo.setCurrentIndex(i)
+                return
+
+        for i in range(combo.count()):
+            if not is_virtual(i):
+                combo.setCurrentIndex(i)
+                return
+        if combo.count():
+            combo.setCurrentIndex(0)
 
     @staticmethod
     def _select_in(combo: QComboBox, wanted) -> bool:
