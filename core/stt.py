@@ -79,7 +79,7 @@ class TokenBucket:
             self.per_minute = max(1, int(per_minute))
             self._times = []
 
-    def acquire(self, timeout: float = 25.0) -> bool:
+    def acquire(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
         while True:
             with self._lock:

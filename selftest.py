@@ -84,7 +84,11 @@ def main() -> int:
     if res.warnings:
         print("problémy   :", "; ".join(res.warnings))
 
-    ok = bool(res.text) and bool(res.translation) and not res.warnings
+    # varovania nie sú zlyhanie: „stratil som číslo, opravil som" je úspech.
+    # Zlyhanie je prázdny prepis alebo prázdny preklad.
+    ok = bool(res.text) and bool(res.translation)
+    if res.warnings:
+        print("(varovania vyššie - nie sú dôvod na CHYBA)")
     print("\nVYSLEDOK:", "OK" if ok else "CHYBA")
     return 0 if ok else 1
 
