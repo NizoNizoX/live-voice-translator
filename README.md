@@ -236,3 +236,22 @@ tools/              testy a diagnostika (viď vyššie)
 - Testy používajú syntetický hlas Edge. Prízvuk, nepresná artikulácia a hovorenie
   cez seba v nich nie sú — to overí až nahrávka reálneho človeka.
 - Windows-only (PortAudio + Media Foundation).
+
+## YouTube (alebo film) s prekladom — dabing
+
+Kábel sa používa ako „odbočka": YouTube hrá do kábla, appka ho odtiaľ číta a do
+reproduktorov hovorí preklad. Originál pritom nepočuť — čistý dabing.
+
+1. **Windows výstup** (ikona reproduktora) nastav na `CABLE Input (VB-Audio Virtual Cable)`.
+2. **Kanál 1** odškrtni hlavičku — vypnutý kanál sa vôbec nespustí.
+   Bez toho by kanál 1 písal do kábla, kanál 2 by ho čítal a prekladali by sa navzájom.
+3. **Kanál 2**: vstup `CABLE Output (VB-Audio Virtual Cable) [Windows WASAPI]`,
+   jazyk vstupu podľa videa (`English`), hlas slovenský, výstup `Speakers (Realtek(R) Audio)`.
+4. Nechaj režim **PREKLADÁM**. Preklad ide do reproduktorov, video je ticho.
+
+Späť na tlmočenie v Teams: kanál 1 zapni, jeho výstup nechaj `CABLE Input`,
+Windows výstup prepni na reproduktory a kanál 2 vypni.
+
+Cena: platí sa za každú rozpoznanú vetu (Groq + prekladač). Keď video necháš
+bežať v tichu, appka prekladá aj hudbu a reklamy — vypnutie kanála 2 to zastaví.
+

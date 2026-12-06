@@ -404,6 +404,11 @@ class MainWindow(QMainWindow):
 
         for title_text, key, src_lang, voice in self.CHANNELS:
             box = QGroupBox(title_text)
+            # vypínač kanála: odškrtnutý kanál sa vôbec nespustí. Bez neho sa
+            # nedá urobiť čistý dabing - kanál 1 by písal do kábla, ktorý
+            # kanál 2 číta, a oba by sa prekladali navzájom.
+            box.setCheckable(True)
+            box.setChecked(True)
             grid = QGridLayout(box)
             grid.setContentsMargins(10, 14, 12, 10)
             grid.setVerticalSpacing(7)
@@ -440,7 +445,8 @@ class MainWindow(QMainWindow):
 
             left.addWidget(box)
             self.ui[key] = {"in": in_combo, "lang": lang_combo, "out": out_combo,
-                            "voice": voice_combo, "state": state, "last": last}
+                            "voice": voice_combo, "state": state, "last": last,
+                            "box": box}
 
             runner = ChannelRunner(title_text.split(" — ")[0], self.pipeline,
                                    emit=lambda payload: self.sig_event.emit(payload),
@@ -457,6 +463,7 @@ class MainWindow(QMainWindow):
                                  ("dev", out_combo), ("cfg", voice_combo)):
                 widget.currentIndexChanged.connect(
                     lambda _=0, k=key, kd=kind: self._apply_channel(k, user_dev=(kd == "dev")))
+            box.toggled.connect(lambda on, k=key: self._set_channel_on(k, on))
 
         self.mode_btn = QPushButton()
         self.mode_btn.setMinimumHeight(48)
@@ -516,6 +523,9 @@ class MainWindow(QMainWindow):
         }
         for _, key, src_lang, voice in self.CHANNELS:
             w = self.ui[key]
+            w["box"].blockSignals(True)
+            w["box"].setChecked(bool(self.cfg.get(f"{key}_on", True)))
+            w["box"].blockSignals(False)
             for combo in (w["in"], w["lang"], w["out"], w["voice"]):
                 combo.blockSignals(True)
             saved_in = self.cfg.get(f"{key}_in")
@@ -627,6 +637,15 @@ class MainWindow(QMainWindow):
     def _apply_channel(self, key: str, save: bool = True, user_dev: bool = False) -> None:
         w = self.ui[key]
         runner = self.runners[key]
+        if not w["box"].isChecked():
+            runner.stop()
+            w["state"].setText("○ vypnutý")
+            w["state"].setStyleSheet("color:#8b94a7; font-weight:bold;")
+            self.cfg[f"{key}_on"] = False
+            if save:
+                save_config(self.cfg)
+            return
+        self.cfg[f"{key}_on"] = True
         spec = w["in"].currentData()
         out = w["out"].currentData()
         if not spec or not out:
@@ -654,6 +673,14 @@ class MainWindow(QMainWindow):
         self.cfg["bypass"] = self.bypass
         if save:
             save_config(self.cfg)
+
+    def _set_channel_on(self, key: str, on: bool) -> None:
+        """Zapnutie/vypnutie kanála za behu - bez reštartu aplikácie."""
+        self.cfg[f"{key}_on"] = bool(on)
+        self._apply_channel(key, save=True)
+        name = self.ui[key]["box"].title().split(" — ")[0]
+        self.log(f"{name}: {'zapnutý' if on else 'vypnutý'}",
+                 "#7dd3a0" if on else "#f5b455")
 
     def _toggle_bypass(self) -> None:
         self.bypass = not self.bypass

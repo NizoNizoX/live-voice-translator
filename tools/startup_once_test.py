@@ -38,10 +38,13 @@ def main() -> int:
     QApplication.processEvents()
 
     per_channel = {name: calls.count(name) for name in set(calls)}
-    print("štarty kanálov pri inicializácii:", per_channel, "spolu:", len(calls))
+    # vypnutý kanál sa nespustí: očakáva sa jeden štart na každý zaškrtnutý kanál
+    enabled = sum(1 for key in win.ui if win.ui[key]["box"].isChecked())
+    print("štarty kanálov pri inicializácii:", per_channel, "spolu:", len(calls),
+          f"| zaškrtnuté: {enabled}")
     for runner in win.runners.values():
         runner.stop()
-    ok = len(calls) == 2 and all(v == 1 for v in per_channel.values())
+    ok = len(calls) == enabled and all(v == 1 for v in per_channel.values())
     print("VYSLEDOK:", "OK" if ok else "DVOJITY START")
     return 0 if ok else 1
 
